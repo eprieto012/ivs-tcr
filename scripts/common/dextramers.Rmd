@@ -1,0 +1,371 @@
+---
+title: "Dextramer annotation"
+author: "Endika Prieto <endikaprieto@vhio.net>"
+date: "2026-06-03"
+---
+
+Dextramer (CSP) counts normalized following dsb.
+
+https://cran.r-project.org/web/packages/dsb/readme/README.html
+
+# setup
+
+The round is chosen with the environment variable `IVS_ROUND` (`R1` by default) and the Cell Ranger run
+with `IVS_CSP_RUN` (an entry of `csp_runs` in params.R: R1 has a second run without gene expression).
+Every value specific to the dataset comes from params.R.
+
+```{r, message=FALSE}
+
+library(dplyr)
+library(ggplot2)
+library(grid)
+library(magrittr)
+library(patchwork)
+library(pdfCluster)
+library(RColorBrewer)
+library(Seurat)
+library(stringr)
+library(tibble)
+library(tidyr)
+
+# --- Project paths: works from renv-ivs-tcr/ (scripts/interactive-R.sh) and from the folder of this script ---
+project_dir <- getwd()
+while (!dir.exists(file.path(project_dir, "renv-ivs-tcr")) && dirname(project_dir) != project_dir) {
+  project_dir <- dirname(project_dir)
+}
+stopifnot(dir.exists(file.path(project_dir, "renv-ivs-tcr")))
+round_id <- Sys.getenv("IVS_ROUND", "R1")
+data_dir <- file.path(project_dir, "data", round_id)          # Cell Ranger outputs and MiXCR clone tables
+results_root <- Sys.getenv("IVS_RESULTS", "results")   # results folder, relative to the project (e.g. IVS_RESULTS=results-rerun)
+results_dir <- file.path(project_dir, results_root, round_id)    # Seurat objects, plots and tables
+source(file.path(project_dir, "scripts", "common", "setup.R"))
+source(file.path(project_dir, "scripts", round_id, "params.R"))
+dir.create(file.path(results_dir, "plots"), recursive = TRUE, showWarnings = FALSE)
+
+# --- Cell Ranger run used for the CSP counts (csp_runs in params.R) ---
+csp_run <- csp_runs[[Sys.getenv("IVS_CSP_RUN", "main")]]
+stopifnot(!is.null(csp_run))
+object_files <- file.path(data_dir, csp_run$folder, sample_dirs)
+stopifnot(all(dir.exists(object_files)))
+object_tags <- sample_tags
+names(object_tags) <- object_files
+
+plots_list <- list()
+
+```
+
+# csp
+
+Cell and dextramer-positive thresholds.
+
+```{r}
+
+get_dextramer_tail_threshold <- function(x,
+                                         adjust = 1,
+                                         min_x_after_peak = 0.05,
+                                         min_y_drop = 0.20) {
+  x <- x[is.finite(x)]
+  dens <- density(x, adjust = adjust)
+  peak_idx <- which.max(dens$y)
+  peak_x <- dens$x[peak_idx]
+  peak_y <- dens$y[peak_idx]
+  dy <- diff(dens$y)
+  local_min_idx <- which(diff(sign(dy)) > 0) + 1
+  local_min_idx <- local_min_idx[
+    local_min_idx > peak_idx &
+      dens$x[local_min_idx] > peak_x + min_x_after_peak &
+      dens$y[local_min_idx] < peak_y * min_y_drop
+  ]
+  if (length(local_min_idx) == 0) {
+    return(NA_real_)
+  }
+  dens$x[local_min_idx[1]]
+}
+data.csp <- list()
+plots.csp <- list()
+plots.pdf.cells <- list()
+plots.pdf.dext <- list()
+thresholds.dext <- list()
+use_manual <- !isFALSE(csp_run$manual_thresholds)   # dextramer_thresholds were recovered from the main run only
+stopifnot(length(object_files) == length(object_tags))
+for (k in seq_along(object_files)) {
+  i <- object_files[k]
+  sample_name <- object_tags[k]
+  raw = Seurat::Read10X(file.path(i, "sample_raw_feature_bc_matrix"))
+  if (isTRUE(csp_run$gex)) {
+  cells = Seurat::Read10X(file.path(i, "sample_filtered_feature_bc_matrix"))
+  stained_cells = colnames(cells$`Gene Expression`)
+  background = setdiff(colnames(raw$`Gene Expression`), stained_cells)
+  prot = raw$`Antibody Capture`
+  rna = raw$`Gene Expression`
+  mtgene = grep(pattern = "^MT-", rownames(rna), value = TRUE)
+  md = data.frame(
+    rna.size = log10(Matrix::colSums(rna)),
+    prot.size = log10(Matrix::colSums(prot)),
+    n.gene = Matrix::colSums(rna > 0),
+    mt.prop = Matrix::colSums(rna[mtgene, ]) / Matrix::colSums(rna)
+  )
+  md$drop.class = ifelse(rownames(md) %in% stained_cells, 'cell', 'background')
+  md = md[md$rna.size > 0 & md$prot.size > 0, ]
+  # counts of every dextramer on its own (prot.size above is the sum of all of them)
+  for (f in rownames(prot)) md[[paste0("csp_", f)]] <- Matrix::colSums(prot[f, rownames(md), drop = FALSE])
+  md$log10.n.gene = log10(md$n.gene)
+  set.seed(1231)
+  sc <- sample(md$log10.n.gene, min(200, length(md$log10.n.gene)))
+  pd <- pdfCluster(matrix(sc, ncol = 1), hmult = 0.75)
+  summary(pd)
+  cl <- pdfCluster::groups(pd)
+  names(cl) <- names(sc)
+  table(cl)
+  tapply(sc, cl, summary)
+  dens <- density(sc)
+  df_cells <- data.frame(sc = sc, cluster = factor(cl))
+  plots.pdf.cells[[sample_name]] <- ggplot(df_cells, aes(x = sc)) +
+    geom_density(fill = "lightgray") +
+    geom_vline(xintercept = tapply(df_cells$sc, df_cells$cluster, min)[-1], linetype = "dashed", color = "gray", size = 1) +
+    geom_text(data = subset(df_cells, cluster == 1), aes(x = sc, y = -0.001, label = "|"), color = "green3") +
+    geom_text(data = subset(df_cells, cluster == 2), aes(x = sc, y = -0.005, label = "|"), color = "red3") +
+    ylim(-0.01, max(density(df_cells$sc)$y)) +
+    ggtitle(paste0(sample_name, " - cell")) +
+    theme_bw()
+  threshold.cell <- tapply(sc, cl, min)[max(length(tapply(sc, cl, min)))]
+  md$drop.class.pdf = ifelse(md$log10.n.gene >= threshold.cell, 'cell', 'background')
+  table(md$drop.class, md$drop.class.pdf)
+  set.seed(1231)
+  pos <- md %>% filter(drop.class.pdf == "cell")
+  sc <- sample(pos$prot.size, min(1000, length(pos$prot.size)))
+  } else {
+    # run without gene expression: every GEM with CSP counts, no cell threshold
+    md <- data.frame(prot.size = log10(Matrix::colSums(raw)))
+    md <- md %>% filter(prot.size > 0)
+    # counts of every dextramer on its own, as in the run with gene expression
+    for (f in rownames(raw)) md[[paste0("csp_", f)]] <- Matrix::colSums(raw[f, rownames(md), drop = FALSE])
+    md$drop.class.pdf <- "cell"
+    set.seed(1231)
+    sc <- sample(md$prot.size, min(500, length(md$prot.size)))
+  }
+  pd <- pdfCluster(matrix(sc, ncol = 1), hmult = 0.75)
+  summary(pd)
+  cl <- pdfCluster::groups(pd)
+  names(cl) <- names(sc)
+  table(cl)
+  tapply(sc, cl, summary)
+  dens <- density(sc)
+  # proposed threshold: dextramer_method in params.R
+  #   "pdfcluster": lower bound of the highest pdfCluster group
+  #   "density_valley": first density valley after the main peak
+  threshold.dext <- switch(dextramer_method,
+    pdfcluster = unname(tapply(sc, cl, min)[max(length(tapply(sc, cl, min)))]),
+    density_valley = get_dextramer_tail_threshold(sc, adjust = 1, min_x_after_peak = 0.05, min_y_drop = 0.20),
+    stop("Unknown dextramer_method: ", dextramer_method)
+  )
+  has_manual <- use_manual && sample_name %in% names(dextramer_thresholds) && !is.na(dextramer_thresholds[[sample_name]])
+  if (is.na(threshold.dext)) {
+    if (!has_manual) {
+      stop("No threshold proposed for ", sample_name, " and none set in dextramer_thresholds (params.R).")
+    }
+    message(sample_name, ": no threshold proposed from the data; the value in params.R is used.")
+    threshold.dext <- dextramer_thresholds[[sample_name]]
+  }
+  thresholds.dext[[sample_name]] <- threshold.dext
+  df_dext <- data.frame(sc = sc, cluster = factor(cl))
+  plot.pdf.dext <- ggplot(df_dext, aes(x = sc)) +
+    geom_density(fill = "lightgray") +
+    geom_vline(xintercept = threshold.dext, linetype = "dashed", color = "black", size = 0.5) +
+    geom_text(data = subset(df_dext, cluster == 1), aes(x = sc, y = -0.001, label = "|"), color = "green3") +
+    geom_text(data = subset(df_dext, cluster == 2), aes(x = sc, y = -0.005, label = "|"), color = "red3") +
+    ylim(-0.01, max(density(df_dext$sc)$y)) +
+    ggtitle(paste0(sample_name, " - dextramer pdfCluster")) +
+    theme_bw() +
+    theme(aspect.ratio = 1)
+  plots.pdf.dext[[sample_name]] <- plot.pdf.dext
+  md$drop.dextramer.pdf.auto = ifelse(md$prot.size >= threshold.dext, 'positive', 'negative')
+  table(md$drop.dextramer.pdf.auto)
+  if (isTRUE(csp_run$gex)) {
+  plot.pdf <- ggplot(md,
+                     aes(x = log10(n.gene),
+                         y = prot.size)
+  ) +
+    theme_bw() +
+    geom_bin2d(bins = 200) +
+    scale_fill_viridis_c(option = "C") +
+    theme(aspect.ratio = 1) +
+    geom_hline(yintercept = threshold.dext, linetype = "dashed", color = "black", size = 1) +
+    geom_vline(xintercept = threshold.cell, linetype = "dashed", color = "black", size = 1) +
+    ggtitle(paste0(sample_name, " - iTAG"))
+  plots.csp[[sample_name]] <- wrap_plots(plot.pdf.dext, plot.pdf, ncol = 1)
+  md <- md %>% select(-log10.n.gene, -drop.class)
+  } else {
+    plot.hist <- ggplot(md, aes(x = prot.size)) +
+      theme_bw() +
+      geom_histogram(bins = 100, fill = "gray80", color = "black") +
+      theme(aspect.ratio = 1) +
+      geom_vline(xintercept = threshold.dext, linetype = "dashed", color = "black") +
+      ggtitle(paste0(sample_name, " - iTAG"))
+    plots.csp[[sample_name]] <- wrap_plots(plot.pdf.dext, plot.hist, ncol = 1)
+  }
+  md$barcode <- rownames(md)
+  md$sample <- sample_name
+  md$cellid <- paste0(sample_name, "_", md$barcode)
+  md$threshold.dext <- threshold.dext
+  data.csp[[sample_name]] <- md
+}
+plots_list[["cell_dextramer_limits"]] <- wrap_plots(plots.csp, ncol = 4)
+print(plots_list[["cell_dextramer_limits"]])
+thresholds.dext
+
+```
+
+# thresholds
+
+The threshold proposed from the data is replaced by the value in `dextramer_thresholds` (params.R) whenever
+that round defines one, so the call does not depend on anyone answering a prompt.
+
+```{r}
+thresholds.dext.manual <- thresholds.dext
+for (i in names(data.csp)) {
+  threshold.dext <- thresholds.dext[[i]]
+  if (use_manual && i %in% names(dextramer_thresholds) && !is.na(dextramer_thresholds[[i]])) {
+    threshold.dext <- dextramer_thresholds[[i]]
+  }
+  message(i, ": proposed ", round(thresholds.dext[[i]], 4), " | used ", round(threshold.dext, 4))
+  thresholds.dext.manual[[i]] <- threshold.dext
+  data.csp[[i]]$drop.dextramer.pdf <- ifelse(data.csp[[i]]$prot.size >= threshold.dext, "positive", "negative")
+  data.csp[[i]]$threshold.dext.manual <- threshold.dext
+  print(table(data.csp[[i]]$drop.class.pdf, data.csp[[i]]$drop.dextramer.pdf))
+}
+unlist(thresholds.dext.manual)
+```
+
+# annotate
+
+Seurat object from data-load.Rmd.
+
+```{r}
+
+obj <- readRDS(file.path(results_dir, "seurat", object_main))
+obj@meta.data$barcode <- str_extract(rownames(obj@meta.data), "(?<=_)[^-]+")
+obj@meta.data$cellid <- row.names(obj@meta.data)
+head(obj)
+
+rownames <- rownames(obj@meta.data)
+
+```
+
+Dextramer-positive and negative cells.
+
+```{r}
+
+data.csp.p <- bind_rows(data.csp, .id = "sample") %>%
+  mutate(cellid = paste0(sample, "_", rownames(.))) %>%
+  filter(drop.class.pdf == "cell")
+
+obj@meta.data <- obj@meta.data %>%
+  left_join(data.csp.p %>% select(cellid, drop.dextramer.pdf, starts_with("csp_")), by = "cellid")
+table(obj@meta.data$sample, obj@meta.data$drop.dextramer.pdf)
+
+```
+
+Dextramer annotation added to the Seurat object.
+
+```{r}
+
+# Each dextramer is read on its own samples (dextramer_labels in params.R): <name>+ and <name>-.
+label_levels <- unlist(lapply(names(dextramer_labels), function(nm) paste0(nm, c("-", "+"))))
+lab <- obj@meta.data$drop.dextramer.pdf
+for (nm in names(dextramer_labels)) {
+  in_dex <- obj@meta.data$tag %in% dextramer_labels[[nm]]
+  lab[in_dex & obj@meta.data$drop.dextramer.pdf == "negative"] <- paste0(nm, "-")
+  lab[in_dex & obj@meta.data$drop.dextramer.pdf == "positive"] <- paste0(nm, "+")
+}
+obj@meta.data$dextramer_label <- factor(lab, levels = label_levels)
+rm(lab, in_dex, nm)
+
+# Internal control
+table(obj@meta.data$dextramer_label, obj@meta.data$sample)
+
+# Every dextramer in every sample: dext_<name> = "+" / "-" (NA = no dextramer call for the cell, "unknown").
+# On its own samples it is dextramer_label; on the other samples the counts of that dextramer alone
+# (csp_<feature>, dextramer_features in params.R) are compared with the threshold it has on its own
+# samples (the highest one, so a threshold of 0 there does not make every cell positive here).
+for (nm in names(dextramer_labels)) {
+  col <- paste0("dext_", gsub("[^A-Za-z0-9]", "_", nm))
+  own <- obj@meta.data$tag %in% dextramer_labels[[nm]]
+  call <- ifelse(own, sub("^.*([+-])$", "\\1", as.character(obj@meta.data$dextramer_label)), NA_character_)
+  if (any(!own)) {
+    feat <- paste0("csp_", dextramer_features[[nm]])
+    stopifnot(feat %in% colnames(obj@meta.data))
+    thr <- max(unlist(thresholds.dext.manual[dextramer_labels[[nm]]]))
+    message(nm, " on its other samples: log10(", dextramer_features[[nm]], " counts) >= ", round(thr, 4))
+    other <- !own & !is.na(obj@meta.data$drop.dextramer.pdf)
+    call[other] <- ifelse(log10(obj@meta.data[[feat]][other]) >= thr, "+", "-")
+  }
+  obj@meta.data[[col]] <- call
+  print(table(obj@meta.data$tag, obj@meta.data[[col]], useNA = "ifany", dnn = c("tag", col)))
+}
+    
+```
+
+# umap
+
+Dextramer-positive cells on the UMAP (skipped when the run has no gene expression).
+
+```{r, fig.width=20, fig.align='center'}
+if (isTRUE(csp_run$umap)) {
+
+# One colour per label: negative grey, positive by dextramer, everything else black.
+cols <- setNames(rep("gray80", length(label_levels)), label_levels)
+for (nm in names(dextramer_labels)) {
+  positive_label <- paste0(nm, "+")
+  if (nm == "PIK3CA-E545K") {
+    cols[positive_label] <- "darkblue"
+  } else {
+    cols[positive_label] <- "red3"
+  }
+}
+cols["unknown"] <- "black"
+
+# Primero reemplaza NAs
+obj$dextramer_label <- as.character(obj$dextramer_label)
+obj$dextramer_label[is.na(obj$dextramer_label)] <- "unknown"
+
+# Ahora convierte a factor con niveles en el orden de cols
+obj$dextramer_label <- factor(obj$dextramer_label, levels = names(cols))
+rownames(obj@meta.data) <- obj$cellid
+
+# one size for every cell, big and dark enough for the negative ones to be seen; positive cells drawn on top
+# (order), so they are not hidden under the negative ones
+cols[cols == "gray80"] <- "gray60"
+
+# Plot
+DefaultAssay(obj) <- "RNA"
+plot <- DimPlot(obj, group.by = "dextramer_label", cols = cols, split.by = "tag", pt.size = 0.5, alpha = 0.8,
+                order = grep("\\+$", names(cols), value = TRUE)) + theme(aspect.ratio = 1)
+plot
+
+  plots_list[["umap_dextramer"]] <- plot
+}
+
+```
+
+# save
+
+Plots.
+
+```{r, warning=FALSE}
+# --- Save plots ---
+folder <- file.path(results_dir, "plots", csp_run$plots)
+dir.create(folder, recursive = TRUE, showWarnings = FALSE)
+for (i in names(plots_list)) {
+  # runs other than the main one add their name (e.g. cell_dextramer_limits_no_gex.pdf)
+  pdf(file = file.path(folder, paste0(i, csp_run$suffix, ".pdf")), width = 297 / 15, height = 210 / 15)
+  print(plots_list[[i]])
+  dev.off()
+}
+# --- Save the Seurat object, only for the run that feeds the frequency tables ---
+if (isTRUE(csp_run$save_object)) {
+  stopifnot(all(c("drop.dextramer.pdf", "dextramer_label") %in% colnames(obj@meta.data)))
+  saveRDS(obj, file.path(results_dir, "seurat", object_dext))
+}
+
+```

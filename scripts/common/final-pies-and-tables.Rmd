@@ -1,0 +1,784 @@
+---
+title: "Final figures and tables: clonotype ids, pies, TCR tables and summary figure"
+author: "Endika Prieto <endikaprieto@vhio.net>"
+date: "2026-11-30"
+---
+
+Last step, on the object of `scripts/common/dextramers.Rmd`. Writes, in results/<round>/:
+
+- `frequencies/tcrs_all_samples.tsv`: every clonotype of every sample (the global table).
+- `plots/pies/pies_global_negative_positive_<sample>.pdf`: global, dextramer-negative and dextramer-positive pies.
+- `plots/summary/dextramer_positive_pies_by_rank.pdf/.tsv`: the summary figure (needs `summary_titles` in params.R).
+
+Every clonotype gets its `clonotype_id` here (section "clonotype ids"): the id of the first analysis
+(`resources/tcr-ids/<round>/tcr_ids.tsv`) or a frozen new one (`tcr_ids_corrected.tsv`).
+
+For every sample, three pie charts stacked vertically: **global** (all the cells of the sample), **dextramer
+negative** and **dextramer positive**. The TCRs are numbered and coloured once per sample, from the global
+pie, and keep that number and colour in the three pies:
+
+- `1`..`10` are the 10 most frequent clonotypes of the whole sample, in decreasing frequency.
+- A clonotype that is not in the global top 10 but is in the top 10 of the positive or of the negative pie
+  continues the numbering (`11`, `12`, ...), also in decreasing frequency in the whole sample.
+- Everything else is `others` (grey).
+
+The global table has, for every clonotype: its sequence, its frequency and rank in each of the three pies,
+CD4/CD8 lineage and ProjecTILs phenotype (called from all the cells of the sample that carry it: a label is
+called when it holds at least `purity_threshold` of the cells with a call, otherwise the categories that
+together reach it are joined with `or`), and its stitchr name if it was reconstructed.
+
+Clonotypes are defined with the combined chain combinations (`cdr3_combi`, `v_gene_combi`, `j_gene_combi`).
+
+Run (from the project root):
+
+```bash
+IVS_ROUND=R1 scripts/run-rmd.sh -J r1-final scripts/common/final-pies-and-tables.Rmd
+```
+
+# setup
+
+```{r, message=FALSE}
+
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+library(RColorBrewer)
+library(readr)
+library(Seurat)
+library(stringr)
+library(tibble)
+library(tidyr)
+
+# --- Project paths: works from renv-ivs-tcr/ (scripts/interactive-R.sh) and from the folder of this script ---
+project_dir <- getwd()
+while (!dir.exists(file.path(project_dir, "renv-ivs-tcr")) && dirname(project_dir) != project_dir) {
+  project_dir <- dirname(project_dir)
+}
+stopifnot(dir.exists(file.path(project_dir, "renv-ivs-tcr")))
+round_id <- Sys.getenv("IVS_ROUND", "R1")
+results_dir <- file.path(project_dir, Sys.getenv("IVS_RESULTS", "results"), round_id)
+source(file.path(project_dir, "scripts", "common", "setup.R"))
+source(file.path(project_dir, "scripts", round_id, "params.R"))
+# setup.R attaches matrixStats (through scDblFinder) after dplyr, and matrixStats::count masks
+# dplyr::count, so every count() below is qualified.
+tables_dir <- file.path(results_dir, "frequencies")      # TCR tables
+pies_dir   <- file.path(results_dir, "plots", "pies")    # per-sample pies
+summary_dir <- file.path(results_dir, "plots", "summary")  # summary figure
+for (d in c(tables_dir, pies_dir)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# --- Parameters of this analysis ---
+top_n <- 10               # clonotypes numbered from each pie; the rest go to "others"
+purity_threshold <- 0.90  # a lineage/phenotype is called when it holds this share of the cells with a call
+
+# --- Object written by scripts/common/dextramers.Rmd ---
+obj_path <- file.path(results_dir, "seurat", object_dext)
+stopifnot(file.exists(obj_path))
+obj <- readRDS(obj_path)
+md <- obj@meta.data
+stopifnot(all(c("sample", "dextramer_label", "celltype", "functional.cluster",
+                "cdr3_combi", "v_gene_combi", "j_gene_combi") %in% colnames(md)))
+
+```
+
+# clonotype ids and per-dextramer frequencies
+
+Cells with a TCR and a dextramer label other than `unknown`. `freq_<dextramer>+` / `freq_<dextramer>-` = cells
+of the clonotype positive / negative for that dextramer over all those cells of the sample (the two add up to
+the clonotype's share of the sample); on its own samples a dextramer's call is `dextramer_label`, on the others
+the `dext_<name>` call of dextramers.Rmd. They become the `pct_<dextramer>+/-` columns of
+`tcrs_all_samples.tsv`.
+
+Every clonotype keeps the id it had in the first analysis (`resources/tcr-ids/<round>/tcr_ids.tsv`), matched
+by its full definition, so the stitchr names (`Sample02_ID0434` = clonotype 434) stay valid. The new ids are
+frozen on top of the original ones in `resources/tcr-ids/<round>/tcr_ids_corrected.tsv`: a definition already
+there keeps its id, and a definition in neither list is appended there with the next number (the original
+list is never changed, and ids are never renumbered). Clonotypes seen only in cells with dextramer label
+`unknown` get no id.
+
+```{r}
+dext_cols <- setNames(paste0("dext_", gsub("[^A-Za-z0-9]", "_", names(dextramer_labels))), names(dextramer_labels))
+stopifnot(all(dext_cols %in% colnames(md)))
+def_cols <- c("v_gene_combi", "j_gene_combi", "cdr3_combi", "chains_combi")
+
+meta <- md %>%
+  select(tag, all_of(def_cols), tag.tcr_combi, dextramer_label, all_of(unname(dext_cols))) %>%
+  filter(tag.tcr_combi == "yes", dextramer_label != "unknown") %>%
+  select(-tag.tcr_combi)
+stopifnot(!anyNA(meta[, unname(dext_cols)]))
+
+freqs <- meta %>%
+  group_by(tag, across(all_of(def_cols))) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  group_by(tag) %>% mutate(freq_sample = count / sum(count)) %>% ungroup() %>%
+  select(-count)
+for (nm in names(dext_cols)) {
+  f <- meta %>%
+    group_by(tag) %>% mutate(n_sample = n()) %>%
+    group_by(tag, across(all_of(def_cols)), call = .data[[dext_cols[[nm]]]]) %>%
+    summarise(freq = n() / dplyr::first(n_sample), .groups = "drop") %>%
+    mutate(call = factor(paste0("freq_", nm, call), levels = paste0("freq_", nm, c("+", "-")))) %>%
+    tidyr::pivot_wider(names_from = call, values_from = freq, values_fill = 0, names_expand = TRUE)
+  freqs <- freqs %>% left_join(f, by = c("tag", def_cols))
+}
+freqs <- freqs %>% mutate(across(starts_with("freq_"), ~ coalesce(.x, 0)))
+for (nm in names(dextramer_labels)) {
+  stopifnot(isTRUE(all.equal(freqs[[paste0("freq_", nm, "+")]] + freqs[[paste0("freq_", nm, "-")]], freqs$freq_sample)))
+}
+
+# Order of the chains of a definition as in data-load.Rmd (TRA then TRB; within a type by V gene, CDR3, J).
+canon_defs <- function(d) {
+  parts <- lapply(seq_len(nrow(d)), function(k) {
+    x <- data.frame(v = strsplit(d$v_gene_combi[k], ";", fixed = TRUE)[[1]],
+                    j = strsplit(d$j_gene_combi[k], ";", fixed = TRUE)[[1]],
+                    cdr3 = strsplit(d$cdr3_combi[k], ";", fixed = TRUE)[[1]],
+                    ch = strsplit(d$chains_combi[k], ";", fixed = TRUE)[[1]])
+    x <- x[order(x$ch, x$v, x$cdr3, x$j, method = "radix"), ]
+    c(paste(x$v, collapse = ";"), paste(x$j, collapse = ";"), paste(x$cdr3, collapse = ";"), paste(x$ch, collapse = ";"))
+  })
+  m <- do.call(rbind, parts)
+  d$v_gene_combi <- m[, 1]; d$j_gene_combi <- m[, 2]; d$cdr3_combi <- m[, 3]; d$chains_combi <- m[, 4]
+  d
+}
+selected_tcrs <- canon_defs(selected_tcrs)
+
+# ids: original list + frozen corrected list; new definitions appended to the corrected list
+tcr_ids <- read.delim(file.path(project_dir, "resources", "tcr-ids", round_id, "tcr_ids.tsv"),
+                      colClasses = "character", check.names = FALSE) %>%
+  mutate(clonotype_id = as.integer(clonotype_id))
+ids_corrected_file <- file.path(project_dir, "resources", "tcr-ids", round_id, "tcr_ids_corrected.tsv")
+if (file.exists(ids_corrected_file)) {
+  ids_corrected <- read.delim(ids_corrected_file, colClasses = "character", check.names = FALSE) %>%
+    mutate(clonotype_id = as.integer(clonotype_id))
+  stopifnot(min(ids_corrected$clonotype_id) > max(tcr_ids$clonotype_id))
+  tcr_ids <- bind_rows(tcr_ids, ids_corrected)
+}
+stopifnot(!anyDuplicated(tcr_ids$clonotype_id), !anyDuplicated(tcr_ids[, def_cols]))
+# The same chains written in another order are the same clonotype: definitions are compared in the order of
+# data-load.Rmd (TRA then TRB; within a type by V gene, CDR3 and J); when several ids share a definition
+# (the first analysis wrote some in two orders) the lowest one is used.
+canon_ids <- canon_defs(tcr_ids) %>% group_by(across(all_of(def_cols))) %>%
+  summarise(clonotype_id = min(clonotype_id), .groups = "drop")
+new_defs <- freqs %>%
+  anti_join(canon_ids, by = def_cols) %>%
+  distinct(across(all_of(def_cols))) %>%
+  arrange(v_gene_combi, j_gene_combi, cdr3_combi, chains_combi) %>%
+  mutate(clonotype_id = max(tcr_ids$clonotype_id) + row_number())
+if (nrow(new_defs) > 0) {
+  write.table(new_defs %>% select(clonotype_id, all_of(def_cols)), ids_corrected_file, sep = "\t", quote = FALSE,
+              row.names = FALSE, append = file.exists(ids_corrected_file), col.names = !file.exists(ids_corrected_file))
+  canon_ids <- bind_rows(canon_ids, new_defs)
+}
+cat("clonotype definitions:", nrow(distinct(freqs, across(all_of(def_cols)))),
+    "| new ids appended to tcr_ids_corrected.tsv:", nrow(new_defs), "\n")
+freqs <- freqs %>% left_join(canon_ids, by = def_cols)
+stopifnot(!anyNA(freqs$clonotype_id))
+
+missing_sel <- setdiff(selected_tcrs$clonotype_id, freqs$clonotype_id)
+if (length(missing_sel) > 0)
+  cat("selected TCRs absent (their chains changed with the TCR rules):", paste(missing_sel, collapse = ", "), "\n")
+
+cat("cells per sample and dextramer label (TCR, label not unknown):\n")
+print(table(meta$tag, meta$dextramer_label))
+```
+
+# clonotype definition
+
+One string per cell, from the MiXCR chain combinations. Cells without a TCR become `no_tcr`.
+
+```{r}
+
+collapse_field <- function(x) {
+  vapply(x, function(v) {
+    if (is.null(v) || all(is.na(v))) return(NA_character_)
+    if (is.list(v)) v <- unlist(v)
+    paste(v, collapse = ";")
+  }, character(1), USE.NAMES = FALSE)
+}
+
+md <- md %>%
+  mutate(
+    cdr3_vj = paste(collapse_field(cdr3_combi),
+                    collapse_field(v_gene_combi),
+                    collapse_field(j_gene_combi), sep = "_"),
+    cdr3_vj = if_else(is.na(cdr3_vj) | cdr3_vj == "NA_NA_NA", "no_tcr", cdr3_vj),
+    dextramer_label = as.character(dextramer_label),
+    group = case_when(
+      grepl("\\+$", dextramer_label) ~ "positive",
+      grepl("-$", dextramer_label) ~ "negative",
+      TRUE ~ NA_character_
+    )
+  )
+
+# clonotype_id of every clonotype (section above)
+clonotype_ids <- freqs %>%
+  distinct(cdr3_vj = paste(cdr3_combi, v_gene_combi, j_gene_combi, sep = "_"), clonotype_id)
+stopifnot(!anyDuplicated(clonotype_ids$cdr3_vj))
+
+# Mean dextramer UMIs (raw counts of each dextramer, csp_<dextramer> from dextramers.Rmd) per sample and
+# clonotype: over all its cells (_all) and over its dextramer-positive cells (_dextpos; NA when it has none).
+csp_cols <- grep("^csp_", colnames(md), value = TRUE)
+stopifnot(length(csp_cols) > 0)
+mean_or_na <- function(x) if (length(x) == 0) NA_real_ else round(mean(x, na.rm = TRUE), 1)
+dext_umi_tab <- md %>% filter(cdr3_vj != "no_tcr") %>%
+  group_by(sample, cdr3_vj) %>%
+  summarise(across(all_of(csp_cols),
+                   list(all = ~ mean_or_na(.x), dextpos = ~ mean_or_na(.x[group %in% "positive"])),
+                   .names = "{.col}__{.fn}"), .groups = "drop") %>%
+  rename_with(~ sub("^csp_(.*)__(all|dextpos)$", "mean_umis_\\1_\\2", .x), contains("__"))
+dext_umi_cols <- setdiff(colnames(dext_umi_tab), c("sample", "cdr3_vj"))
+
+{
+  # Suspected cross-sample contamination. Origin of a chain (chain type from its V
+  # gene + CDR3) = the sample where the largest share of the cells with a TCR carry it. A clonotype is flagged
+  # ("*") when its chains have different origins (e.g. a TRA from one sample paired with a TRB from another).
+  # It only depends on the clonotype definition, so it is the same in every sample.
+  split_def <- function(cdr3_vj) {
+    parts <- regmatches(cdr3_vj, regexec("^(.*)_([^_]*)_([^_]*)$", cdr3_vj))[[1]]
+    cdr3 <- strsplit(parts[2], ";", fixed = TRUE)[[1]]; v <- strsplit(parts[3], ";", fixed = TRUE)[[1]]
+    if (length(cdr3) != length(v)) return(character(0))
+    paste(substr(v, 1, 3), cdr3)                                   # "TRA CALSLTGGGNKLTF"
+  }
+  chain_cells <- md %>% filter(cdr3_vj != "no_tcr") %>%
+    mutate(cell = rownames(.), chain = lapply(cdr3_vj, split_def)) %>%
+    select(sample, cell, chain) %>% tidyr::unnest(chain) %>% distinct()
+  cells_per_sample <- md %>% filter(cdr3_vj != "no_tcr") %>% dplyr::count(sample, name = "n_sample")
+  chain_origin <- chain_cells %>% dplyr::count(sample, chain, name = "cells") %>%
+    left_join(cells_per_sample, by = "sample") %>%
+    mutate(frac = cells / n_sample) %>%
+    group_by(chain) %>% slice_max(frac, n = 1, with_ties = FALSE) %>% ungroup() %>%
+    transmute(chain, origin = sample)
+  cross_flag <- function(defs) {
+    bind_rows(lapply(unique(defs), function(d) {
+      ch <- split_def(d)
+      o <- chain_origin$origin[match(ch, chain_origin$chain)]
+      tibble(cdr3_vj = d,
+             cross_sample = if (length(unique(na.omit(o))) > 1) "*" else "",
+             chain_origin = paste(sprintf("%s:%s", ch, o), collapse = "; "))
+    }))
+  }
+  cross_tab <- cross_flag(unique(md$cdr3_vj[md$cdr3_vj != "no_tcr"]))
+
+  # UMI rule (data-load.Rmd). Per sample and clonotype: cells from which a chain was dropped for
+  # having < chain_frac (data-load.Rmd) of the UMIs of the main chain of its type, and which chains (most frequent first).
+  umi_tab <- md %>% filter(cdr3_vj != "no_tcr") %>%
+    mutate(dropped = gsub(" \\([^)]*\\)", "", chains_dropped_umi)) %>%
+    group_by(sample, cdr3_vj) %>%
+    summarise(cells_umi_dropped = sum(chains_dropped_umi != ""),
+              umi_dropped_chains = {
+                x <- unlist(strsplit(dropped[dropped != ""], "; ", fixed = TRUE))
+                if (length(x) == 0) "" else { tb <- sort(table(x), decreasing = TRUE)
+                  paste(sprintf("%s x%d", names(tb), as.integer(tb)), collapse = "; ") }
+              }, .groups = "drop")
+}
+corrected_cols <- c("cross_sample", "chain_origin", "cells_umi_dropped", "umi_dropped_chains")
+
+cat("cells per sample and dextramer label:\n")
+print(table(md$sample, md$dextramer_label, useNA = "ifany"))
+
+```
+
+# TCR numbering
+
+Per sample: the global top `r top_n` first, then the clonotypes that only enter the top `r top_n` of the
+positive or the negative pie, all in decreasing frequency in the whole sample (ties broken alphabetically).
+
+```{r}
+
+# Counts and rank of every clonotype in a set of cells. Ties (same number of cells) are broken by
+# `priority` (clonotypes listed there first, in that order) and then alphabetically.
+rank_clones <- function(df, priority = character(0)) {
+  df %>%
+    filter(cdr3_vj != "no_tcr") %>%
+    dplyr::count(cdr3_vj, name = "cells") %>%
+    arrange(desc(cells), match(cdr3_vj, priority), cdr3_vj) %>%
+    mutate(pct = cells / sum(cells) * 100, rank = row_number())
+}
+
+numbering <- list()   # per sample: cdr3_vj -> TCR number, plus counts in the three pies
+for (i in sample_tags) {
+  df <- md %>% filter(sample == i)
+  global <- rank_clones(df)
+  pos <- rank_clones(df %>% filter(group %in% "positive"))
+  neg <- rank_clones(df %>% filter(group %in% "negative"))
+
+  top_global <- global$cdr3_vj[global$rank <= top_n]
+  emerging <- setdiff(union(pos$cdr3_vj[pos$rank <= top_n], neg$cdr3_vj[neg$rank <= top_n]), top_global)
+  emerging <- global %>% filter(cdr3_vj %in% emerging) %>% arrange(rank) %>% pull(cdr3_vj)
+  numbered <- c(top_global, emerging)
+
+  numbering[[i]] <- tibble(sample = i, tcr_number = seq_along(numbered), cdr3_vj = numbered) %>%
+    mutate(tcr = as.character(tcr_number),
+           top10_in = vapply(cdr3_vj, function(x) paste(c(
+             if (x %in% top_global) "global",
+             if (x %in% pos$cdr3_vj[pos$rank <= top_n]) "positive",
+             if (x %in% neg$cdr3_vj[neg$rank <= top_n]) "negative"), collapse = ";"),
+             character(1))) %>%
+    left_join(global %>% select(cdr3_vj, cells_global = cells, pct_global = pct, rank_global = rank),
+              by = "cdr3_vj") %>%
+    left_join(pos %>% select(cdr3_vj, cells_positive = cells, pct_positive = pct, rank_positive = rank),
+              by = "cdr3_vj") %>%
+    left_join(neg %>% select(cdr3_vj, cells_negative = cells, pct_negative = pct, rank_negative = rank),
+              by = "cdr3_vj")
+}
+
+numbering_all <- bind_rows(numbering)
+print(as_tibble(numbering_all %>% select(sample, tcr, top10_in, cells_global, cells_positive, cells_negative)),
+      n = 200)
+
+```
+
+# pie charts
+
+The legend shows the `clonotype_id` of each numbered TCR (`ID_574`; `*` = suspected cross-sample
+contamination); the numbers only fix the colours. Numbers 1..10 take the Paired palette (interpolated; the 6th, olive, replaced by purple); the
+numbers from 11 on take extra colours that do not repeat them. In every pie the slices go clockwise from 12 o'clock from the most to the least frequent clonotype of
+that pie, whatever their number; `others` (and `no TCR`) go last.
+
+```{r}
+
+n_max <- max(numbering_all$tcr_number)
+base_colors <- colorRampPalette(brewer.pal(8, "Paired"))(11)[seq_len(top_n)]
+base_colors[6] <- "#9E7BB5"   # the interpolated 6th colour is olive; purple instead
+extra_colors <- c(brewer.pal(8, "Dark2"), brewer.pal(9, "Set1"), brewer.pal(8, "Accent"))
+stopifnot(n_max <= top_n + length(extra_colors))
+tcr_colors <- setNames(c(base_colors, extra_colors)[seq_len(n_max)], as.character(seq_len(n_max)))
+tcr_colors <- c(tcr_colors, "others" = "gray70", "no TCR" = "white")
+
+pie_panel <- function(df, nums, title, empty_note) {
+  if (nrow(df) == 0) {
+    return(ggplot() +
+             annotate("text", x = 0, y = 0, label = empty_note) +
+             labs(title = title) +
+             theme_void() +
+             theme(plot.title = element_text(hjust = 0.5, face = "bold")))
+  }
+  slices <- df %>%
+    left_join(nums %>% select(cdr3_vj, tcr), by = "cdr3_vj") %>%
+    mutate(slice = case_when(cdr3_vj == "no_tcr" ~ "no TCR",
+                             !is.na(tcr) ~ tcr,
+                             TRUE ~ "others")) %>%
+    dplyr::count(slice, name = "cells") %>%
+    mutate(freq = cells / sum(cells) * 100,
+           rest = slice %in% c("others", "no TCR")) %>%
+    arrange(rest, desc(cells), as.integer(suppressWarnings(as.numeric(slice)))) %>%
+    mutate(slice = factor(slice, levels = slice))
+  ggplot(slices, aes(x = "", y = freq, fill = slice)) +
+    # reverse = TRUE stacks the first level first, so it starts at 12 o'clock and goes clockwise
+    geom_col(color = "black", linewidth = 0.1, width = 1, position = position_stack(reverse = TRUE)) +
+    coord_polar(theta = "y", direction = 1) +
+    labs(title = title, subtitle = paste0(nrow(df), " cells")) +
+    theme_void() +
+    theme(plot.title = element_text(hjust = 0.5, face = "bold"),
+          plot.subtitle = element_text(hjust = 0.5))
+}
+
+for (i in sample_tags) {
+  df <- md %>% filter(sample == i)
+  nums <- numbering[[i]]
+  dex_name <- sub("[+-]$", "", na.omit(unique(df$dextramer_label))[1])
+  # One legend, from the global pie: every numbered TCR has cells there (the global pie holds all the
+  # cells of the sample), whereas the positive/negative pies can lack some and would draw blank keys.
+  legend_levels <- c(nums$tcr, "others", if (any(df$cdr3_vj == "no_tcr")) "no TCR")
+  # legend shows the clonotype_id of each numbered TCR ("ID_574", "*" = suspected cross-sample), not its number
+  ids <- nums %>% left_join(clonotype_ids, by = "cdr3_vj") %>% left_join(cross_tab, by = "cdr3_vj") %>%
+    mutate(lab = if_else(is.na(clonotype_id), tcr, paste0("ID_", clonotype_id, coalesce(cross_sample, ""))))
+  legend_labels <- c(setNames(ids$lab, ids$tcr), "others" = "others", "no TCR" = "no TCR")
+
+  p <- pie_panel(df, nums, paste0(i, ": global"), "") /
+    (pie_panel(df %>% filter(group %in% "negative"), nums, paste0(dex_name, "-"),
+               "no dextramer-negative cells\n(threshold 0: every cell is positive)") +
+       theme(legend.position = "none")) /
+    (pie_panel(df %>% filter(group %in% "positive"), nums, paste0(dex_name, "+"),
+               "no dextramer-positive cells") + theme(legend.position = "none")) +
+    plot_layout(guides = "collect") &
+    scale_fill_manual(values = tcr_colors, limits = legend_levels, labels = legend_labels[legend_levels],
+                      drop = FALSE, name = "TCR ID")
+
+  pdf(file.path(pies_dir, paste0("pies_global_negative_positive_", i, ".pdf")),
+      width = 6, height = 13)
+  print(p)
+  dev.off()
+}
+
+```
+
+# numbered TCRs per sample (printed in the log)
+
+```{r}
+
+# Joins the categories, in decreasing order, that together reach purity_threshold.
+mixed_label <- function(categories, counts, threshold, max_terms = 3) {
+  keep <- !is.na(categories)
+  categories <- categories[keep]; counts <- counts[keep]
+  if (length(categories) == 0) return(NA_character_)
+  ord <- order(counts, decreasing = TRUE)
+  categories <- categories[ord]; counts <- counts[ord]
+  shares <- counts / sum(counts)
+  if (shares[1] >= threshold) return(categories[1])
+  n_terms <- which(cumsum(shares) >= threshold)[1]
+  if (is.na(n_terms) || n_terms > max_terms) n_terms <- min(max_terms, length(categories))
+  paste(categories[seq_len(n_terms)], collapse = " or ")
+}
+
+annotate_cells <- function(df) {
+  lineage <- df %>%
+    filter(celltype %in% c("cd4", "cd8")) %>%
+    mutate(celltype = recode(celltype, cd4 = "CD4", cd8 = "CD8")) %>%
+    dplyr::count(celltype)
+  pheno <- df %>% filter(!is.na(functional.cluster)) %>%
+    mutate(functional.cluster = as.character(functional.cluster)) %>%
+    dplyr::count(functional.cluster) %>%
+    arrange(desc(n))
+  n_cd4 <- sum(lineage$n[lineage$celltype == "CD4"])
+  n_cd8 <- sum(lineage$n[lineage$celltype == "CD8"])
+  n_called <- n_cd4 + n_cd8
+  tibble(
+    cells_cd4 = n_cd4,
+    cells_cd8 = n_cd8,
+    cells_lineage_unknown = nrow(df) - n_called,
+    pct_cd4 = if (n_called > 0) n_cd4 / n_called * 100 else NA_real_,
+    pct_cd8 = if (n_called > 0) n_cd8 / n_called * 100 else NA_real_,
+    lineage = if (n_called == 0) NA_character_ else
+      mixed_label(lineage$celltype, lineage$n, purity_threshold),
+    phenotype = mixed_label(pheno$functional.cluster, pheno$n, purity_threshold),
+    phenotype_breakdown = if (nrow(pheno) == 0) NA_character_ else
+      paste(sprintf("%s:%.1f%%", pheno$functional.cluster, pheno$n / sum(pheno$n) * 100), collapse = "; ")
+  )
+}
+
+# selected TCRs never reconstructed (stitchr_name NA) are left out, so their stitchr_name stays empty
+stitchr_names <- selected_tcrs %>%
+  filter(!is.na(stitchr_name)) %>%
+  transmute(cdr3_vj = paste(cdr3_combi, v_gene_combi, j_gene_combi, sep = "_"), stitchr_name) %>%
+  group_by(cdr3_vj) %>%
+  summarise(stitchr_name = paste(unique(stitchr_name), collapse = "; "), .groups = "drop")
+
+for (i in sample_tags) {
+  cells_i <- md %>% filter(sample == i, cdr3_vj %in% numbering[[i]]$cdr3_vj)
+  annot <- cells_i %>%
+    group_by(cdr3_vj) %>%
+    group_modify(~ annotate_cells(.x)) %>%
+    ungroup()
+
+  tab <- numbering[[i]] %>%
+    # split from the right: MiXCR writes out-of-frame CDR3s with "_" inside (e.g. CALSREV_YNKLIF)
+    extract(cdr3_vj, into = c("cdr3", "v_gene", "j_gene"), regex = "^(.*)_([^_]*)_([^_]*)$",
+            remove = FALSE) %>%
+    left_join(annot, by = "cdr3_vj") %>%
+    left_join(stitchr_names, by = "cdr3_vj") %>%
+    left_join(clonotype_ids, by = "cdr3_vj") %>%
+    left_join(cross_tab, by = "cdr3_vj") %>%
+    left_join(umi_tab, by = c("sample", "cdr3_vj")) %>%
+    left_join(dext_umi_tab, by = c("sample", "cdr3_vj")) %>%
+    select(sample, tcr, clonotype_id, all_of(corrected_cols), top10_in, cdr3, v_gene, j_gene,
+           cells_global, pct_global, rank_global,
+           cells_positive, pct_positive, rank_positive,
+           cells_negative, pct_negative, rank_negative, all_of(dext_umi_cols),
+           lineage, pct_cd4, pct_cd8, cells_cd4, cells_cd8, cells_lineage_unknown,
+           phenotype, phenotype_breakdown, stitchr_name) %>%
+    mutate(across(starts_with("pct_"), ~ round(.x, 2)))
+
+  print(as_tibble(tab %>% select(tcr, top10_in, pct_global, pct_positive, pct_negative,
+                                 lineage, phenotype, stitchr_name)), n = 100)
+}
+
+# Selected TCRs that are not numbered in their sample (they would sit in "others").
+not_numbered <- selected_tcrs %>%
+  transmute(stitchr_name, cdr3_vj = paste(cdr3_combi, v_gene_combi, j_gene_combi, sep = "_")) %>%
+  inner_join(md %>% filter(cdr3_vj != "no_tcr") %>% distinct(sample, cdr3_vj), by = "cdr3_vj") %>%
+  anti_join(numbering_all, by = c("sample", "cdr3_vj"))
+cat("selected TCRs not numbered in a sample where they appear:", nrow(not_numbered), "\n")
+print(as_tibble(not_numbered), n = 100)
+
+```
+
+# one table with every clonotype of every sample
+
+`frequencies/tcrs_all_samples.tsv`: one row per sample and clonotype (every clonotype, not only the numbered ones),
+with its cells and % within the sample in the global, dextramer-positive and dextramer-negative cells (% of
+the cells of that set with a TCR, as in the pies), its number in the sample pies (`tcr`, empty when it is in
+`others`), the per-dextramer split `pct_<dextramer>+` / `pct_<dextramer>-` (the `freq_` columns of
+clonotype-id section as %: over ALL the cells of the sample, so + and - add up to the clonotype's share of the
+sample; 0 on samples not stained positive for that dextramer), whether it was reconstructed with stitchr, and its CD4/CD8 lineage and ProjecTILs phenotype with
+the same rules as the per-sample tables (`purity_threshold`, from all the cells of the sample that carry it). A few
+clonotypes seen only in cells with dextramer label `unknown` have no `clonotype_id` (they are not in the
+clonotype-id section).
+
+```{r}
+
+pct_in <- function(df, set) {
+  df %>% filter(cdr3_vj != "no_tcr") %>%
+    dplyr::count(sample, cdr3_vj, name = "cells") %>%
+    group_by(sample) %>% mutate(pct = cells / sum(cells) * 100) %>% ungroup() %>%
+    rename_with(~ paste0(.x, "_", set), c(cells, pct))
+}
+
+cells_tcr <- md %>% filter(cdr3_vj != "no_tcr")
+annot_all <- cells_tcr %>%
+  group_by(sample, cdr3_vj) %>%
+  group_modify(~ annotate_cells(.x)) %>%
+  ungroup()
+
+# Per-dextramer split (clonotype-id section): freq_<dextramer>+/- = cells of the clonotype positive/negative for
+# that dextramer over all the cells of the sample (TCR, dextramer label not unknown); here as %, renamed pct_.
+dext_freqs <- freqs %>%
+  transmute(sample = tag,
+            cdr3_vj = paste(cdr3_combi, v_gene_combi, j_gene_combi, sep = "_"),
+            across(matches("^freq_.+[+-]$"), ~ .x * 100)) %>%
+  rename_with(~ sub("^freq_", "pct_", .x), starts_with("freq_"))
+stopifnot(!anyDuplicated(dext_freqs[, c("sample", "cdr3_vj")]), !anyNA(dext_freqs))
+dext_pct_cols <- setdiff(colnames(dext_freqs), c("sample", "cdr3_vj"))
+
+# rank of every clonotype in each pie of its sample (as in the pies: ties alphabetically)
+ranks_in <- function(df, set) {
+  bind_rows(lapply(sample_tags, function(i) rank_clones(df %>% filter(sample == i)) %>%
+                     transmute(sample = i, cdr3_vj, rank))) %>%
+    rename_with(~ paste0("rank_", set), rank)
+}
+all_tab <- pct_in(md, "global") %>%
+  left_join(pct_in(md %>% filter(group %in% "positive"), "positive"), by = c("sample", "cdr3_vj")) %>%
+  left_join(pct_in(md %>% filter(group %in% "negative"), "negative"), by = c("sample", "cdr3_vj")) %>%
+  left_join(dext_freqs, by = c("sample", "cdr3_vj")) %>%
+  mutate(across(starts_with("cells_"), ~ coalesce(.x, 0L)),
+         across(starts_with("pct_"), ~ coalesce(.x, 0))) %>%
+  left_join(ranks_in(md, "global"), by = c("sample", "cdr3_vj")) %>%
+  left_join(ranks_in(md %>% filter(group %in% "positive"), "positive"), by = c("sample", "cdr3_vj")) %>%
+  left_join(ranks_in(md %>% filter(group %in% "negative"), "negative"), by = c("sample", "cdr3_vj")) %>%
+  left_join(numbering_all %>% select(sample, cdr3_vj, tcr, top10_in), by = c("sample", "cdr3_vj")) %>%
+  left_join(clonotype_ids, by = "cdr3_vj") %>%
+  left_join(stitchr_names, by = "cdr3_vj") %>%
+  mutate(reconstructed = if_else(is.na(stitchr_name), "no", "yes")) %>%
+  left_join(annot_all, by = c("sample", "cdr3_vj")) %>%
+  left_join(cross_tab, by = "cdr3_vj") %>%
+  left_join(umi_tab, by = c("sample", "cdr3_vj")) %>%
+  left_join(dext_umi_tab, by = c("sample", "cdr3_vj")) %>%
+  extract(cdr3_vj, into = c("cdr3", "v_gene", "j_gene"), regex = "^(.*)_([^_]*)_([^_]*)$") %>%
+  arrange(factor(sample, levels = sample_tags), desc(cells_global), clonotype_id) %>%
+  select(sample, clonotype_id, all_of(corrected_cols), cdr3, v_gene, j_gene,
+         cells_global, pct_global, rank_global, cells_positive, pct_positive, rank_positive,
+         cells_negative, pct_negative, rank_negative,
+         all_of(dext_pct_cols), all_of(dext_umi_cols),
+         tcr, top10_in, reconstructed, stitchr_name,
+         lineage, pct_cd4, pct_cd8, cells_cd4, cells_cd8, cells_lineage_unknown,
+         phenotype, phenotype_breakdown) %>%
+  mutate(across(starts_with("pct_"), ~ round(.x, 3)))
+# Clonotypes found only in cells with dextramer_label "unknown" have no clonotype_id: left empty.
+cat("rows without clonotype_id (only in dextramer 'unknown' cells):", sum(is.na(all_tab$clonotype_id)), "\n")
+
+write_tsv(all_tab, file.path(tables_dir, "tcrs_all_samples.tsv"), na = "")
+cat("rows:", nrow(all_tab), "\n")
+print(all_tab %>% dplyr::count(sample, reconstructed))
+print(as_tibble(all_tab %>% filter(reconstructed == "yes") %>%
+                  select(sample, clonotype_id, cells_global, pct_positive, lineage, phenotype)), n = 100)
+
+```
+
+# summary figure: pies coloured by the rank in the sample
+
+Only when `summary_titles` is defined in `params.R` (the panels follow its order and titles; the names
+are the sample tags). Top row ("All cells"): every cell of the sample with a TCR, clonotypes by rank clockwise
+from 12 o'clock; the `r top_n` most frequent are coloured `top-1`, `top-2`... (whatever their %), the rest is
+white (`others`). Bottom row ("Dextramer-barcoded"): the dextramer-positive cells; its `r top_n` most frequent
+with at least `min_pct` % keep the colour they have in the top row, or get a new one (`dextramer-1`...) when
+they are not coloured there.
+
+The TCRs reconstructed with stitchr (`stitchr_name` in `selected_tcrs`) of the sample (their `group`; several
+groups separated by ";") and every clonotype coloured in either row get a leader line and their ID (their
+`clonotype_id`: `ID_434`; `ID_512A / ID_512B` when stitchr built two alpha-beta pairs from one clonotype) in
+each pie where they have cells, also inside `others`. `*`: suspected cross-sample contamination (chains whose
+main sample differs). Ties in the ranking are broken by the order of `selected_tcrs`, then alphabetically.
+
+```{r}
+
+# Label of a reconstructed clonotype: "ID_<clonotype_id>", with the A/B suffix of its stitchr name when
+# stitchr built two pairs from it ("Sample01_ID0512A; Sample01_ID0512B" -> "ID_512A / ID_512B").
+id_label <- function(id, name) {
+  hits <- regmatches(name, gregexpr(paste0("ID_?0*", id, "[A-Z]?(?![0-9])"), name, perl = TRUE))[[1]]
+  if (length(hits) == 0) return(paste0("ID_", id))
+  paste(paste0("ID_", sub("^ID_?0*", "", hits)), collapse = " / ")
+}
+
+# Draws the summary figure from the cells in md_in and writes plots/summary/<stem>.pdf and plots/summary/<stem>.tsv.
+# Top row ("all"): every cell of the sample with a TCR, clonotypes by rank clockwise from 12 o'clock; the
+# top_n are coloured top-1, top-2... (whatever their %). Bottom row ("pos"): dextramer-positive cells; its
+# top_n with >= min_pct % keep the colour they have in the top row, or get a new colour (dextramer-1...) when they
+# are not coloured there, and those are also drawn in the top row at their position in the sample. The rest
+# is white ("others (<min_pct%)"), one white slice per run of consecutive non-coloured clonotypes.
+min_pct <- 5
+others_lab <- "others"
+make_summary <- function(md_in, stem, row_titles) {
+  slices_all <- list(); labels_all <- list(); missing_all <- list()
+  for (i in names(summary_titles)) {
+    rank_tabs <- list(all = rank_clones(md_in %>% filter(sample == i), priority = reconstructed$cdr3_vj),
+                      pos = rank_clones(md_in %>% filter(sample == i, group %in% "positive"),
+                                        priority = reconstructed$cdr3_vj))
+    top_all <- rank_tabs$all %>% filter(rank <= top_n) %>%
+      transmute(cdr3_vj, colour = paste0("top-", rank))
+    top_pos <- rank_tabs$pos %>% filter(rank <= top_n, pct >= min_pct) %>% pull(cdr3_vj)
+    extra <- setdiff(top_pos, top_all$cdr3_vj)
+    colours <- bind_rows(top_all, tibble(cdr3_vj = extra, colour = paste0("dextramer-", seq_along(extra))))
+    # top row: only the sample top_n is coloured (the dextramer-N ones only get their line if validated)
+    highlighted <- list(all = top_all$cdr3_vj, pos = top_pos)
+    for (rw in names(rank_tabs)) {
+      d <- rank_tabs[[rw]] %>% arrange(rank) %>% left_join(colours, by = "cdr3_vj") %>%
+        mutate(colour = if_else(cdr3_vj %in% highlighted[[rw]], colour, others_lab))
+      white <- d$colour == others_lab
+      d$block <- cumsum(c(TRUE, !(white[-1] & white[-length(white)])))
+      tot <- sum(d$cells)
+      sl <- d %>% group_by(block) %>%
+        summarise(colour = dplyr::first(colour), cdr3_vj = if (dplyr::first(colour) == others_lab) NA_character_ else dplyr::first(cdr3_vj),
+                  cells = sum(cells), .groups = "drop") %>%
+        # angles in radians, 0 at 12 o'clock, clockwise (ggforce convention)
+        mutate(sample = i, row = rw, pct = cells / tot * 100,
+               end = 2 * pi * cumsum(cells) / tot, start = lag(end, default = 0))
+      slices_all[[paste(i, rw)]] <- sl
+      # every reconstructed (validated) clonotype of this sample (group), and any other with a coloured slice,
+      # gets a line to the point of the pie where it falls, also inside "others" (left white there)
+      pos_clone <- d %>% mutate(end = 2 * pi * cumsum(cells) / tot, start = lag(end, default = 0),
+                                mid = (start + end) / 2) %>% select(cdr3_vj, mid)
+      rec <- reconstructed %>%
+        left_join(rank_tabs[[rw]] %>% select(cdr3_vj, cells, pct), by = "cdr3_vj") %>%
+        mutate(has_slice = cdr3_vj %in% highlighted[[rw]]) %>%
+        # validated of this sample, or highlighted in either row of this sample (line only where not coloured)
+        filter(in_group(group, i) | cdr3_vj %in% colours$cdr3_vj)
+      labels_all[[paste(i, rw)]] <- rec %>% filter(!is.na(cells)) %>%
+        left_join(pos_clone, by = "cdr3_vj") %>%
+        mutate(sample = i, row = rw)
+      missing_all[[paste(i, rw)]] <- rec %>% filter(!has_slice) %>%
+        mutate(sample = i, row = rw, cells = coalesce(cells, 0L), pct = coalesce(pct, 0))
+    }
+  }
+  slices_df <- bind_rows(slices_all)
+  labels_df <- bind_rows(labels_all)
+  missing_df <- bind_rows(missing_all)
+
+  # Label positions: elbow from the rim, then horizontal to a column on each side; labels on the same
+  # side are spread vertically so they never overlap.
+  spread <- function(y, gap = 0.23) {
+    o <- order(y, decreasing = TRUE); y2 <- y[o]
+    for (k in seq_along(y2)[-1]) y2[k] <- min(y2[k], y2[k - 1] - gap)
+    out <- y; out[o] <- y2; out
+  }
+  labels_df <- labels_df %>%
+    mutate(x0 = sin(mid), y0 = cos(mid),
+           x1 = 1.12 * sin(mid), y1 = 1.12 * cos(mid),
+           side = if_else(x0 >= 0, 1, -1)) %>%
+    group_by(sample, row, side) %>%
+    mutate(y_lab = spread(y1)) %>%
+    ungroup() %>%
+    mutate(x_lab = side * 1.3, hjust = if_else(side > 0, 0, 1),
+           x_txt = x_lab + side * 0.05)
+
+  missing_txt <- missing_df %>%
+    group_by(sample, row) %>%
+    summarise(txt = paste0("In ", others_lab, ":\n",
+                           paste(sprintf("%s (%s)", id,
+                                         ifelse(cells == 0, "0 cells", sprintf("%.1f%%", pct))),
+                                 collapse = "\n")), .groups = "drop")
+
+  facets <- function(d) d %>% mutate(panel = factor(summary_titles[sample], levels = summary_titles),
+                                     row_lab = factor(row_titles[row], levels = row_titles))
+  slices_df <- facets(slices_df); labels_df <- facets(labels_df); missing_txt <- facets(missing_txt)
+
+  # One row per slice and pie: the clonotype (CDR3, V and J of every chain, in the MiXCR chain order,
+  # ";"-separated), its colour and the stitchr ID shown on the figure.
+  summary_table <- slices_df %>%
+    transmute(pie = if_else(row == "pos", "dextramer+", "all cells"), sample, colour, cells,
+              pct = round(pct, 2), cdr3_vj) %>%
+    left_join(reconstructed %>% select(cdr3_vj, stitchr_id = id), by = "cdr3_vj") %>%
+    left_join(clonotype_ids, by = "cdr3_vj") %>%
+    left_join(cross_tab, by = "cdr3_vj") %>%
+    extract(cdr3_vj, into = c("cdr3", "v_gene", "j_gene"), regex = "^(.*)_([^_]*)_([^_]*)$",
+            remove = FALSE) %>%
+    mutate(title = gsub("\n", " | ", summary_titles[sample])) %>%
+    select(pie, sample, title, colour, cells, pct, clonotype_id, stitchr_id, cross_sample, chain_origin,
+           cdr3, v_gene, j_gene, cdr3_vj)
+  write_tsv(summary_table, file.path(summary_dir, paste0(stem, ".tsv")), na = "")
+
+  n_extra <- sum(grepl("^dextramer-", unique(slices_df$colour)))
+  fill_levels <- c(paste0("top-", seq_len(top_n)), if (n_extra > 0) paste0("dextramer-", seq_len(n_extra)), others_lab)
+  fill_colors <- setNames(c(base_colors, extra_colors[seq_len(n_extra)], "white"), fill_levels)
+  # One plot per row, its title written horizontally above it (a vertical strip at the left overlapped the
+  # ID labels of the first pie); the sample titles only on the top row; one legend for both.
+  row_plot <- function(rw, show_strips) {
+    sl <- slices_df %>% filter(row == rw); lb <- labels_df %>% filter(row == rw)
+    ggplot() +
+      ggforce::geom_arc_bar(data = sl,
+                            aes(x0 = 0, y0 = 0, r0 = 0, r = 1, start = start, end = end, fill = colour),
+                            color = "gray40", linewidth = 0.2) +
+      geom_segment(data = lb, aes(x = x0, y = y0, xend = x1, yend = y1), linewidth = 0.3) +
+      geom_segment(data = lb, aes(x = x1, y = y1, xend = x_lab, yend = y_lab), linewidth = 0.3) +
+      geom_text(data = lb, aes(x = x_txt, y = y_lab, label = id, hjust = hjust), size = 5) +
+      facet_wrap(~ panel, nrow = 1, drop = FALSE) +
+      coord_fixed(xlim = c(-1.9, 1.9), ylim = c(-1.2, 1.2), clip = "off") +
+      scale_fill_manual(values = fill_colors,
+                        limits = intersect(fill_levels, slices_df$colour), drop = FALSE,
+                        name = "Rank in the global\nclonotype frequency\n(top row)") +
+      theme_void(base_size = 14) +
+      theme(strip.text = if (show_strips) element_text(face = "plain", size = 14, margin = margin(b = 4)) else element_blank(),
+            # same size as the TCR IDs (geom_text size 5 = 14 pt) and the sample titles
+            legend.title = element_text(size = 14),
+            legend.text = element_text(size = 14),
+            panel.spacing = unit(0.5, "lines"),
+            # (the ID labels on the left of the first pie stay within the panel)
+            plot.margin = margin(5.5, 5.5, 5.5, -20))
+  }
+  # Row title written vertically in its own column, left of the row (it cannot overlap the pies or their IDs)
+  row_block <- function(rw, show_strips, show_legend) {
+    # drawn after the pies (design "BA": B = title, left column) and without clipping, so it is on top of
+    # them; shifted 15 pt to the right, towards the first pie
+    ttl <- wrap_elements(full = grid::textGrob(row_titles[[rw]], rot = 90,
+                                               x = unit(0.5, "npc") + unit(15, "pt"),
+                                               gp = grid::gpar(fontsize = 18, fontface = "bold")),
+                         clip = FALSE)
+    p <- row_plot(rw, show_strips)
+    if (!show_legend) p <- p + theme(legend.position = "none")
+    p + ttl + plot_layout(design = "BA", widths = unit(c(0.4, 1), c("in", "null")))
+  }
+  # the legend is drawn once, from the top row (its scale limits list every colour of both rows)
+  pies <- row_block("all", TRUE, TRUE) / row_block("pos", FALSE, FALSE) +
+    plot_layout(guides = "collect")
+
+  pdf(file.path(summary_dir, paste0(stem, ".pdf")), width = 20.5, height = 9)
+  print(pies)
+  dev.off()
+  # the same figure as PNG, to be shown in the README
+  ragg::agg_png(file.path(summary_dir, paste0(stem, ".png")), width = 20.5, height = 9,
+                units = "in", res = 150, background = "white")
+  print(pies)
+  dev.off()
+  print(as_tibble(labels_df %>% select(row, sample, id, cells, pct, has_slice)), n = 60)
+  print(as_tibble(missing_df %>% select(row, sample, id, cells, pct)), n = 60)
+}
+
+if (exists("summary_titles")) {
+  dir.create(summary_dir, recursive = TRUE, showWarnings = FALSE)
+  # in the order of selected_tcrs (the tie-break of the ranking); "*" on the IDs of suspected cross-sample TCRs
+  reconstructed <- selected_tcrs %>%
+    filter(!is.na(stitchr_name), !clonotype_id %in% if (exists("summary_hide_ids")) summary_hide_ids else character(0)) %>%
+    transmute(cdr3_vj = paste(cdr3_combi, v_gene_combi, j_gene_combi, sep = "_"), group,
+              id = mapply(id_label, clonotype_id, stitchr_name))
+  stopifnot(!anyDuplicated(reconstructed$cdr3_vj))
+  reconstructed <- reconstructed %>% left_join(cross_flag(reconstructed$cdr3_vj), by = "cdr3_vj") %>%
+    mutate(id = paste0(id, cross_sample))
+  print(as.data.frame(reconstructed %>% select(id, group, chain_origin)))
+  # group of each sample in selected_tcrs (S01 = Sample1 ...); a TCR can list several groups ("S01;S02")
+  group_of <- setNames(sprintf("S%02d", as.integer(sub("\\D+", "", sample_tags))), sample_tags)
+  in_group <- function(g, i) vapply(strsplit(coalesce(g, ""), ";", fixed = TRUE),
+                                    function(x) group_of[i] %in% trimws(x), logical(1))
+  # every cell already has >= 1 TRA and >= 1 TRB (data-load.Rmd)
+  # clonotypes left out of the summary figure (summary_exclude_ids in params.R): their cells are removed from its pies
+  excl <- clonotype_ids$cdr3_vj[clonotype_ids$clonotype_id %in% if (exists("summary_exclude_ids")) as.integer(summary_exclude_ids) else integer(0)]
+  cat("cells left out of the summary figure (summary_exclude_ids):\n"); print(table(md$sample[md$cdr3_vj %in% excl]))
+  reconstructed <- reconstructed %>% filter(!cdr3_vj %in% excl)
+  make_summary(md %>% filter(!cdr3_vj %in% excl), "dextramer_positive_pies_by_rank",
+              c(all = "Global\nclonotype frequency", pos = "Dextramer-barcoded\nclonotype frequency"))
+}
+
+```
+
+# session
+
+```{r}
+sessionInfo()
+```

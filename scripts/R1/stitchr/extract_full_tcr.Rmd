@@ -1,0 +1,226 @@
+---
+title: "Full TCR sequences for synthesis (R1)"
+author: "Endika Prieto <endikaprieto@vhio.net>"
+date: "2023-12-19"
+---
+
+# setup
+
+```{r setup, include=FALSE}
+library(dplyr)
+library(data.table)
+```
+
+Paths and parameters. The V/J alleles and CDR3 of the selected TCRs are in `data/R1/stitchr/`:
+`input_stitchr_AGZ_suballeles.tsv` is written by hand from the selected clonotypes (`selected_tcrs` in
+`scripts/R1/params.R`), each TCR twice — with the bare genes and with the donor sub-alleles taken from
+`<donor>_dominant_alleles_summary.tsv` (`scripts/R1/mixcr/script_mixcr_imgt_per_donor.sh`) — and
+`candidates.txt` lists the names to keep for the synthesis order.
+
+The two `bash` chunks are run by hand (`run-rmd.sh` never runs bash chunks) and need `STITCHR_DIR`.
+
+```{r}
+
+# --- Project paths: works from renv-ivs-tcr/ (scripts/interactive-R.sh) and from the folder of this script ---
+project_dir <- getwd()
+while (!dir.exists(file.path(project_dir, "renv-ivs-tcr")) && dirname(project_dir) != project_dir) {
+  project_dir <- dirname(project_dir)
+}
+stopifnot(dir.exists(file.path(project_dir, "renv-ivs-tcr")))
+round_id <- Sys.getenv("IVS_ROUND", "R1")
+data_dir <- file.path(project_dir, "data", round_id)          # Cell Ranger outputs and MiXCR clone tables
+results_root <- Sys.getenv("IVS_RESULTS", "results")   # results folder, relative to the project (e.g. IVS_RESULTS=results-rerun)
+results_dir <- file.path(project_dir, results_root, round_id)    # Seurat objects, plots and tables
+data.path <- file.path(data_dir, "stitchr")                        # inputs: stitchr input table and candidates.txt
+out.path <- file.path(results_dir, "stitchr")                      # stitchr output and the final full TCR sequences
+constant.path <- file.path(project_dir, "resources", "stitchr-constants") # constant regions and furin-P2A (txt files)
+dir.create(out.path, recursive = TRUE, showWarnings = FALSE)
+
+```
+
+# references
+
+IMGT references for stitchr (run by hand; needs STITCHR_DIR).
+
+https://github.com/JamieHeather/IMGTgeneDL
+
+```{bash}
+#!/usr/bin/env bash
+set -euo pipefail
+DATA_DIR="${DATA_DIR:-${STITCHR_DIR:?set STITCHR_DIR to the local stitchr repository}/Data}"
+ENV_DIR="${ENV_DIR:-$HOME/.venvs/stitchr-imgt}"
+if [ "$#" -eq 0 ]; then
+  SPECIES=("human")
+else
+  SPECIES=("$@")
+fi
+command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 not found."; exit 1; }
+mkdir -p "$DATA_DIR"
+python3 -m venv "$ENV_DIR"
+# shellcheck disable=SC1091
+source "$ENV_DIR/bin/activate"
+python -m pip install --upgrade pip
+python -m pip install --upgrade stitchr IMGTgeneDL
+echo "Using:"
+python -m pip show stitchr IMGTgeneDL | awk '/^Name:|^Version:/ {print}'
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+for SP in "${SPECIES[@]}"; do
+  RUN_ID="$(printf '%s' "$SP" | tr -c '[:alnum:]_.-' '_')"
+  RUN_DIR="$TMP_DIR/$RUN_ID"
+  mkdir -p "$RUN_DIR"
+  echo "Downloading latest IMGT references for: $SP"
+  (
+    cd "$RUN_DIR"
+    IMGTgeneDL -n -s "$SP" -m stitchr
+  )
+  GENERATED_DIRS="$(find "$RUN_DIR" -mindepth 1 -maxdepth 1 -type d -print)"
+  N_DIRS="$(printf '%s\n' "$GENERATED_DIRS" | sed '/^$/d' | wc -l | tr -d ' ')"
+  if [ "$N_DIRS" != "1" ]; then
+    echo "ERROR: Expected one generated species directory for '$SP', found $N_DIRS."
+    printf '%s\n' "$GENERATED_DIRS"
+    exit 1
+  fi
+  SRC_DIR="$GENERATED_DIRS"
+  SPECIES_DIR="$(basename "$SRC_DIR")"
+  DEST_DIR="$DATA_DIR/$SPECIES_DIR"
+  STAMP="$(date +%Y%m%d-%H%M%S)"
+  if [ -d "$DEST_DIR" ]; then
+    BACKUP_DIR="$DATA_DIR/archived-${STAMP}-${SPECIES_DIR}"
+    echo "Backing up existing reference folder:"
+    echo "  $DEST_DIR"
+    echo "  -> $BACKUP_DIR"
+    cp -R "$DEST_DIR" "$BACKUP_DIR"
+  fi
+  rm -rf "$DEST_DIR"
+  mkdir -p "$DEST_DIR"
+  rsync -a "$SRC_DIR"/ "$DEST_DIR"/
+  echo "Updated:"
+  echo "  $DEST_DIR"
+  echo "Reference provenance:"
+  if [ -f "$DEST_DIR/data-production-date.tsv" ]; then
+    cat "$DEST_DIR/data-production-date.tsv"
+  else
+    echo "WARNING: data-production-date.tsv not found."
+  fi
+  echo "Required files present:"
+  for F in data-production-date.tsv imgt-data.fasta J-region-motifs.tsv C-region-motifs.tsv TRA.fasta TRB.fasta TRG.fasta TRD.fasta; do
+    if [ -f "$DEST_DIR/$F" ]; then
+      echo "  OK  $F"
+    else
+      echo "  --  $F not present"
+    fi
+  done
+  if [ -f "$DEST_DIR/C-region-motifs.tsv" ]; then
+    echo "Non-empty final-column entries in C-region-motifs.tsv, inspect manually if unexpected:"
+    awk -F '\t' 'NR > 1 && $NF != "" {print}' "$DEST_DIR/C-region-motifs.tsv" || true
+  fi
+done
+echo "Done."
+```
+
+# stitchr
+
+thimble builds the variable regions (run by hand; needs STITCHR_DIR).
+
+```{bash}
+# Run from the project root (ivs-tcr/); STITCHR_DIR = local copy of the stitchr repository (Scripts/thimble.py)
+PROJECT="$PWD"
+cd "${STITCHR_DIR:?set STITCHR_DIR}/Scripts"
+python3 thimble.py -in "$PROJECT/data/R1/stitchr/input_stitchr_AGZ_suballeles.tsv" -o "$PROJECT/results/R1/stitchr/output_stitchr_suballeles.tsv"
+```
+
+# assemble
+
+Variable alpha (VA) and beta (VB) sequences from the stitchr output.
+
+```{r}
+stichr <- fread(file.path(out.path, "output_stitchr_suballeles.tsv"))
+stichr <- stichr %>% select(1:5, 24) # select relevant columns (ID and AA sequences, include warnings).
+
+# load constant alpha and beta sequences
+
+
+trac_aa <- readLines(file.path(constant.path,"TRAC.01.txt"))
+trbc_aa <- readLines(file.path(constant.path,"TRBC1.01.txt"))
+trac_nt <- readLines(file.path(constant.path,"TRAC.01_nt.txt"))
+trbc_nt <- readLines(file.path(constant.path,"TRBC1.01_nt.txt"))
+
+# extract constant alpha and beta from:
+
+stichr_variable <- stichr
+
+# replace second amino acid by alanine (A)
+
+stichr_variable$TRB_aa <- as.character(sapply(stichr_variable$TRB_aa, function(x) { substr(x, 2, 2) <- "A"; x }))
+
+# eliminate trbc_aa from VB
+
+stichr_variable$TRB_aa <- sapply(stichr_variable$TRB_aa, function(x) {
+  gsub(trbc_aa, "", x)
+})
+
+stichr_variable$TRB_aa <- sapply(stichr_variable$TRB_aa, function(x) {
+  substr(x, 1, nchar(x) - 1)
+})
+
+# eliminate trac_aa from VA
+
+stichr_variable$TRA_aa <- sapply(stichr_variable$TRA_aa, function(x) {
+  gsub(trac_aa, "", x)
+})
+
+stichr_variable$TRA_aa <- sapply(stichr_variable$TRA_aa, function(x) {
+  substr(x, 1, nchar(x) - 1)
+})
+```
+
+Fusing VA/VB to the mouse constant regions creates an intermediate codon, read as an ambiguous "X" amino acid.
+
+https://www.uniprot.org/uniprotkb/A0A075B5J4/entry#sequences
+
+To avoid it, the last amino acid of VA and VB is removed and replaced by an aspartate (D) in the mTCRα
+constant and a glutamate (E) in the mTCRβ constant.
+
+mTCRα constant: DIQNPEPAVYQLKDPRSQDSTLCLFTDFDSQINVPKTMESGTFITDKCVLDMKAMDSKSNGAIAWSNQTSFTCQDIFKETNATYPSSDVPCDATLTEKSFETDMNLNFQNLLVIVLRILLLKVAGFNLLMTLRLWSS
+mTCRβ constant: EDLRNVTPPKVSLFEPSKAEIANKQKATLVCLARGFFPDHVELSWWVNGKEVHSGVCTDPQAYKESNYSYCLSSRLRVSATFWHNPRNHFRCQVQFHGLSEEDKWPEGSPKPVTQNISAEAWGRADCGITSASYQQGVLSATILYEILLGKATLYAVLVSTLVVMAMVKRKNS
+
+Load mouse TCR constant sequences and furin+P2A region.
+
+```{r}
+mtcrb_aa <- readLines(file.path(constant.path,"mTCR_constant_beta.txt"))
+mtcra_aa <- readLines(file.path(constant.path,"mTCR_constant_alpha.txt"))
+furin_P2A <- readLines(file.path(constant.path,"furin_P2A.txt"))
+```
+
+Full TCR: VA + mouse alpha constant + furin-P2A + VB + mouse beta constant.
+
+The pMSGV1 plasmid already carries the mouse alpha constant region; it is not included when the construct
+is cloned into that vector.
+
+```{r}
+stichr_variable$TCR_order <- paste0(
+  stichr_variable$TRB_aa,
+  mtcrb_aa,
+  furin_P2A,
+  stichr_variable$TRA_aa,
+  mtcra_aa                          # the mouse alpha constant region is needed here (RNA-based delivery)
+)
+```
+
+# selection
+
+TCRs to validate (data/R1/stitchr/candidates.txt).
+
+```{r, warning=FALSE}
+candidates <- readLines(file.path(data.path, "candidates.txt"))
+```
+
+# order
+
+Table for the Twist synthesis order.
+
+```{r}
+stichr_variable_sub <- subset(stichr_variable, subset = TCR_name %in% candidates) %>% select(TCR_name, TCR_order)
+write.table(stichr_variable_sub, file = file.path(out.path, "full_TCR_sequences_suballeles.tsv"), sep = "\t", row.names = F, quote = F)
+```

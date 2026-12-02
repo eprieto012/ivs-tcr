@@ -1,0 +1,22 @@
+﻿[gene-expression]
+reference, /refsing/refdata-gex-GRCh38-2024-A
+create-bam,false
+
+[vdj]
+reference,/refsing/refdata-cellranger-vdj-GRCh38-alts-ensembl-7.1.0
+
+[feature]
+reference,/agrosmulti/FeatureRef_Pool1.csv
+
+[libraries]
+fastq_id,fastqs,feature_types
+ITAG_50_VDJ-SCI7T001-SCI5T001_22VV7VLT4,/rawdata/01.RawData/ITAG_50_VDJ,VDJ
+ITAG_51_CSP-AK32133-AK32134_22VV7VLT4,/rawdata/01.RawData/ITAG_51_CSP,Antibody Capture
+ITAG_52_GEX-SCI7T013-SCI5T013_22YJVGLT4,/rawdata/01.RawData/ITAG_52_GEX,Gene Expression
+
+[samples]
+sample_id,ocm_barcode_ids
+sample1,OB1
+sample2,OB2
+sample3,OB3
+sample4,OB4

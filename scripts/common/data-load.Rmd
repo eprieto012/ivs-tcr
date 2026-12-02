@@ -1,0 +1,1173 @@
+---
+title: "Data load, QC and annotation"
+author: "Endika Prieto <endikaprieto@vhio.net>"
+date: "2026-04-24"
+---
+
+# setup
+
+The round is chosen with the environment variable `IVS_ROUND` (`R1` by default) and every value specific to
+the dataset comes from scripts/<round>/params.R.
+
+Results in results/<round>/. TCRs: MiXCR tables read whole (`quote = ""`; productive chains of the
+main MiXCR cell group of each cell); per cell and chain type the Cell Ranger contigs of the GEM have priority over
+MiXCR; one chain per V gene (same V = PCR chimera); a second chain is kept with >= `chain_frac` of the UMIs of
+the main one; cells with 2 or more TRB (doublets) or without at least one TRA and one TRB are removed. See the
+"corrected TCR" section.
+
+```{r, warning=FALSE, message=FALSE}
+# --- Load libraries and custom functions ---
+set.seed(123)
+# --- Project paths: works from renv-ivs-tcr/ (scripts/interactive-R.sh) and from the folder of this script ---
+project_dir <- getwd()
+while (!dir.exists(file.path(project_dir, "renv-ivs-tcr")) && dirname(project_dir) != project_dir) {
+  project_dir <- dirname(project_dir)
+}
+stopifnot(dir.exists(file.path(project_dir, "renv-ivs-tcr")))
+round_id <- Sys.getenv("IVS_ROUND", "R1")
+data_dir <- file.path(project_dir, "data", round_id)          # Cell Ranger outputs and MiXCR clone tables
+results_root <- Sys.getenv("IVS_RESULTS", "results")   # results folder, relative to the project (e.g. IVS_RESULTS=results-rerun)
+results_dir <- file.path(project_dir, results_root, round_id)    # Seurat objects, plots and tables
+source(file.path(project_dir, "scripts", "common", "setup.R"))
+source(file.path(project_dir, "scripts", round_id, "params.R"))
+dir.create(file.path(results_dir, "seurat"), recursive = TRUE, showWarnings = FALSE)
+
+# --- Define data loading paths ---
+datapath_load <- file.path(data_dir, gex_folder)                # Cell Ranger multi: one folder per sample
+datapath_mixcr <- file.path(data_dir, "mixcr")                  # MiXCR clone tables
+sheet_mixcr <- file.path(results_dir, "mixcr", "10x-sample-sheet.tsv")   # input of script_mixcr_gex.sh
+
+# --- TCR rules (see above) ---
+stopifnot(exists("vdj_contigs"), exists("chain_frac"), exists("cr_min_umi"))   # params.R
+
+# --- Initialize lists for plot storage ---
+plots_list <- list()
+pdfcluster_plots <- list()
+```
+
+# data load
+
+Ambient RNA assessed with SoupX (no correction applied).
+
+https://cran.r-project.org/web/packages/SoupX/vignettes/pbmcTutorial.html
+https://www.sc-best-practices.org/preprocessing_visualization/quality_control.html
+https://cellgeni.github.io/notebooks/html/new-10kPBMC-SoupX.html
+
+```{r}
+object_files <- file.path(datapath_load, sample_dirs)
+stopifnot(all(dir.exists(object_files)))
+object_tags <- sample_tags
+obj_VH <- list()
+soupX_VH <- list()
+for (i in seq_along(object_files)) {
+  toc <- Read10X(file.path(object_files[i], "sample_filtered_feature_bc_matrix"))
+  if (is.list(toc)) {
+    toc <- toc[["Gene Expression"]]
+    }
+  toc_seurat <- CreateSeuratObject(toc)
+  obj_VH[[as.character(object_tags[i])]] <- toc_seurat
+  obj_VH[[as.character(object_tags[i])]]$tag <- paste0(object_tags[i], "_")
+  tod <- Read10X(file.path(object_files[i], "sample_raw_feature_bc_matrix"))
+  if (is.list(tod)) {
+    tod <- tod[["Gene Expression"]]
+    }
+  sc <- SoupChannel(tod, toc)
+  toc_seurat <- PercentageFeatureSet(toc_seurat, pattern = "^MT-", col.name = "percent.mt")
+  toc_seurat <- SCTransform(toc_seurat, vars.to.regress = "percent.mt", verbose = FALSE)
+  toc_seurat <- RunPCA(toc_seurat, verbose = FALSE)
+  toc_seurat <- RunTSNE(toc_seurat, dims = 1:10, seed.use = 123)
+  toc_seurat <- RunUMAP(toc_seurat, dims = 1:10, seed.use = 123)
+  toc_seurat <- FindNeighbors(toc_seurat, dims = 1:10, verbose = FALSE)
+  toc_seurat <- FindClusters(toc_seurat, verbose = FALSE, resolution = 1.2, random.seed = 123)
+  DefaultAssay(toc_seurat) <- "RNA"
+  meta <- toc_seurat@meta.data
+  umap <- toc_seurat@reductions$umap@cell.embeddings
+  sc <- setClusters(sc, setNames(meta$seurat_clusters, rownames(meta)))
+  sc <- setDR(sc, umap)
+  sc  <- autoEstCont(sc, forceAccept = TRUE)
+  soupX_VH[[as.character(object_tags[i])]] <- sc
+  rm(toc, toc_seurat, tod, sc, meta, umap)
+}
+saveRDS(soupX_VH, file.path(results_dir, "seurat", "soupX.rds"))
+rm(object_files, object_tags)
+```
+
+IC01 - gene-level contribution to the ambient RNA.
+
+```{r}
+plots_soupX <- list()
+for (i in names(soupX_VH)) {
+  data_i <- head(
+    soupX_VH[[i]]$soupProfile[
+      order(soupX_VH[[i]]$soupProfile$est, decreasing = TRUE), 
+    ],
+    n = 50
+  )
+  data_i$gene <- as.character(row.names(data_i))
+  data_i$gene <- factor(data_i$gene, levels = data_i$gene)
+  data_i$source <- ifelse(
+    grepl("^MT-", data_i$gene), "mito",
+    ifelse(grepl("^RPS|^RPL", data_i$gene), "ribo", "other")
+  )
+  plot_i <- ggplot(data_i, aes(x = gene, y = est, fill = source)) +
+    geom_col(width = 0.8) +
+    geom_text(
+      aes(label = ifelse(source == "other", as.character(gene), "")),
+      hjust = -0.1, vjust = -0.5,
+      size = 2.5,
+      angle = 45
+    ) +
+    coord_cartesian(ylim = c(0, 0.13), clip = "off") +
+    scale_fill_manual(
+      values = c(
+        "mito" = "red3",
+        "ribo" = "gray60",
+        "other" = "gray20"
+      )
+    ) +
+    labs(
+      title = i,
+      x = NULL,
+      y = "SoupX estimate",
+      fill = "Source"
+    ) +
+    theme_ic +
+    theme(
+      axis.text.x = element_blank(),
+      axis.ticks.x = element_blank()
+    )
+  plots_soupX[[as.character(i)]] <- plot_i
+}
+plots_list[["IC01_soupX"]] <- wrap_plots(plots_soupX, ncol = 2)
+print(plots_list$IC01_soupX)
+rm(soupX_VH, plots_soupX, i, data_i, plot_i)
+```
+
+IC02 - count distribution across samples.
+
+```{r}
+names <- names(obj_VH)
+gene <- "CD3E"
+gpha <- lapply(
+  setNames(names, names),
+  function(x) {
+    df <- data.frame(counts = obj_VH[[x]]@assays$RNA$counts[gene, ])
+    ggplot(df, aes(x = counts)) +
+      geom_histogram(
+        bins = 50,
+        fill = "gray50",
+        color = "black",
+        linewidth = 0.2
+      ) +
+      ggtitle(x) +
+      scale_x_continuous(
+        breaks = seq(0, max(df$counts, na.rm = TRUE), by = 10),
+        expand = expansion(mult = c(0, 0.02))
+      ) +
+      labs(
+        x = "Counts",
+        y = "Cells"
+      ) +
+      theme_ic
+  }
+)
+plots_list[["IC02_counts"]] <- wrap_plots(gpha, ncol = 2)
+print(plots_list$IC02_counts)
+rm(gpha, gene)
+```
+
+VDJ data loaded with djvdj.
+
+https://rnabioco.github.io/djvdj/
+
+```{r}
+vdj_dirs <- file.path(datapath_load, sample_dirs, vdj_subdir)   # vdj_subdir is "" when the files sit in the sample folder
+vdj_dirs <- setNames(vdj_dirs, sample_dirs)
+stopifnot(all(file.exists(file.path(vdj_dirs, "filtered_contig_annotations.csv"))))
+for (i in seq_along(vdj_dirs)){
+  so <- obj_VH[[i]]
+  so <- import_vdj(so, vdj_dir = vdj_dirs[[i]])
+  obj_VH[[i]] <- so
+}
+rm(vdj_dirs, so, datapath_load, i)
+```
+
+Sample annotation by time point.
+
+```{r}
+for (nm in names(obj_VH)) {
+  obj <- obj_VH[[nm]]
+  obj$sample <- nm
+  new_names <- paste0(obj$tag, colnames(obj))
+  obj <- RenameCells(obj, new.names = new_names)
+  obj_VH[[nm]] <- obj
+}
+rm(obj, nm, new_names)
+```
+
+Sample merging.
+
+```{r}
+obj <- c(obj_VH)
+obj <- Reduce(merge, obj)
+obj <- JoinLayers(obj)
+obj$tag <- gsub("_$", "", obj$tag)
+obj@meta.data$tag <- factor(obj@meta.data$tag, levels = sample_tags)
+rm(obj_VH)
+```
+
+# qc
+
+QC overview.
+
+```{r, warning=FALSE}
+# --- Logreads ---
+obj$logreads <- log(colSums(obj$RNA))
+# --- Mito and ribo genes ---
+obj <- PercentageFeatureSet(obj, pattern = "^MT-", col.name = "percent.mt")
+obj <- PercentageFeatureSet(obj, pattern="^RPL", col.name = "percent.rpl")
+obj <- PercentageFeatureSet(obj, pattern="^RPS", col.name = "percent.rps")
+obj <- PercentageFeatureSet(obj, pattern="^RPS|^RPL", col.name = "percent.rpa")
+# --- TCR genes---
+obj <- PercentageFeatureSet(obj, pattern="^TRAV", col.name = "TRAV.avg")
+obj <- PercentageFeatureSet(obj, pattern="^TRAJ", col.name = "TRAJ.avg")
+obj <- PercentageFeatureSet(obj, pattern="^TRBV", col.name = "TRBV.avg")
+obj <- PercentageFeatureSet(obj, pattern="^TRBJ", col.name = "TRBJ.avg")
+obj <- PercentageFeatureSet(obj, pattern="^TRGV", col.name = "TRGV.avg")
+obj <- PercentageFeatureSet(obj, pattern="^TRDV", col.name = "TRDV.avg")
+```
+
+TCR-positive and TCR-negative cell subsets.
+
+```{r}
+md <- obj@meta.data
+n1 <- rownames(subset(md, subset = !is.na(cdr3)))
+n2 <- rownames(subset(md, subset = is.na(cdr3)))
+obj$tag.tcr <- ifelse(colnames(obj) %in% n1, "yes", "no")
+```
+
+IC03 - QC metrics by TCR status.
+
+```{r}
+metrics <- c("percent.mt", "percent.rpa", "TRAV.avg", "TRBV.avg")
+# --- Cells with TCR ---
+qc_tcr <- list()
+for (i in metrics) {
+  plot_i <- ggplot(
+    md[n1, , drop = FALSE],
+    aes(x = tag, y = .data[[i]], fill = tag)
+  ) +
+    geom_boxplot(
+      outlier.alpha = 0.2,
+      linewidth = 0.3
+    ) +
+    scale_fill_brewer(palette = "Paired") +
+    labs(
+      y = i
+    ) +
+    theme_ic +
+    theme(
+      axis.text.x = element_text(angle = 45, hjust = 1),
+      legend.position = "none"
+    )
+  if (i == "percent.mt") {
+    plot_i <- plot_i +
+      geom_hline(
+        yintercept = 10,
+        linetype = "dashed",
+        color = "black",
+        linewidth = 0.3
+      )
+  }
+  qc_tcr[[i]] <- plot_i
+}
+# --- Cells without TCR ---
+qc_no_tcr <- list()
+for (i in metrics) {
+  plot_i <- ggplot(
+    md[n2, , drop = FALSE],
+    aes(x = tag, y = .data[[i]], fill = tag)
+  ) +
+    geom_boxplot(
+      outlier.alpha = 0.2,
+      linewidth = 0.3
+    ) +
+    scale_fill_brewer(palette = "Paired") +
+    labs(
+      y = i
+    ) +
+    theme_ic +
+    theme(
+      axis.text.x = element_text(angle = 45, hjust = 1),
+      legend.position = "none"
+    )
+  if (i == "percent.mt") {
+    plot_i <- plot_i +
+      geom_hline(
+        yintercept = 10,
+        linetype = "dashed",
+        color = "black",
+        linewidth = 0.3
+      )
+  }
+  qc_no_tcr[[i]] <- plot_i
+}
+# --- Plots ---
+plots_list[["IC03_qc_tcr"]] <- wrap_plots(qc_tcr, ncol = 2) +
+  plot_annotation(title = "Cells with TCR")
+plots_list[["IC03_qc_no_tcr"]] <- wrap_plots(qc_no_tcr, ncol = 2) +
+  plot_annotation(title = "Cells without TCR")
+print(plots_list[["IC03_qc_tcr"]])
+print(plots_list[["IC03_qc_no_tcr"]])
+rm(i, metrics, plot_i, qc_tcr, qc_no_tcr)
+```
+
+IC04 - mitochondrial and ribosomal content.
+
+```{r}
+metrics <- c("percent.mt", "percent.rpl", "percent.rps", "percent.rpa")
+# --- Cells with TCR ---
+qc_curves_tcr <- list()
+for (i in metrics) {
+  thresholds <- seq(0, 70, by = 1)
+  results <- data.frame(
+    threshold = numeric(),
+    passing_cells = numeric(),
+    tag = character()
+  )
+  for (j in unique(md$tag)) {
+    tag_data <- md[n1, , drop = FALSE]
+    tag_data <- tag_data[tag_data$tag == j, , drop = FALSE]
+    if (nrow(tag_data) == 0) next
+    for (k in thresholds) {
+      percent_passing <- mean(tag_data[[i]] <= k, na.rm = TRUE)
+      results <- rbind(
+        results,
+        data.frame(
+          threshold = k,
+          passing_cells = percent_passing,
+          tag = j
+        )
+      )
+    }
+  }
+  results$tag <- factor(results$tag, levels = unique(md$tag))
+  plot_i <- ggplot(results, aes(x = threshold, y = passing_cells, color = tag)) +
+    geom_line(linewidth = 0.6) +
+    scale_color_brewer(palette = "Paired") +
+    scale_y_continuous(limits = c(0, 1), expand = expansion(mult = c(0, 0.02))) +
+    labs(
+      x = paste0("max_", i),
+      y = "Fraction passing filter",
+      color = "Sample"
+    ) +
+    theme_ic
+  if (i == "percent.mt") {
+    plot_i <- plot_i +
+      geom_vline(
+        xintercept = 10,
+        linetype = "dashed",
+        linewidth = 0.3,
+        color = "black"
+      )
+  }
+  qc_curves_tcr[[i]] <- plot_i
+}
+# --- Cells without TCR ---
+qc_curves_no_tcr <- list()
+for (i in metrics) {
+  thresholds <- seq(0, 70, by = 1)
+  results <- data.frame(
+    threshold = numeric(),
+    passing_cells = numeric(),
+    tag = character()
+  )
+  for (j in unique(md$tag)) {
+    tag_data <- md[n2, , drop = FALSE]
+    tag_data <- tag_data[tag_data$tag == j, , drop = FALSE]
+    if (nrow(tag_data) == 0) next
+    for (k in thresholds) {
+      percent_passing <- mean(tag_data[[i]] <= k, na.rm = TRUE)
+      results <- rbind(
+        results,
+        data.frame(
+          threshold = k,
+          passing_cells = percent_passing,
+          tag = j
+        )
+      )
+    }
+  }
+  results$tag <- factor(results$tag, levels = unique(md$tag))
+  plot_i <- ggplot(results, aes(x = threshold, y = passing_cells, color = tag)) +
+    geom_line(linewidth = 0.6) +
+    scale_color_brewer(palette = "Paired") +
+    scale_y_continuous(limits = c(0, 1), expand = expansion(mult = c(0, 0.02))) +
+    labs(
+      x = paste0("max_", i),
+      y = "Fraction passing filter",
+      color = "Sample"
+    ) +
+    theme_ic
+  if (i == "percent.mt") {
+    plot_i <- plot_i +
+      geom_vline(
+        xintercept = 10,
+        linetype = "dashed",
+        linewidth = 0.3,
+        color = "black"
+      )
+  }
+  qc_curves_no_tcr[[i]] <- plot_i
+}
+# --- Plots ---
+plots_list[["IC04_qc_mt_filt_tcr"]] <- wrap_plots(qc_curves_tcr, ncol = 2) +
+  plot_annotation(title = "Cells with TCR")
+plots_list[["IC04_qc_mt_filt_no_tcr"]] <- wrap_plots(qc_curves_no_tcr, ncol = 2) +
+  plot_annotation(title = "Cells without TCR")
+print(plots_list[["IC04_qc_mt_filt_tcr"]])
+print(plots_list[["IC04_qc_mt_filt_no_tcr"]])
+rm(
+  md, n1, n2, i, j, k, metrics, thresholds, results, tag_data, percent_passing,
+  plot_i, qc_curves_tcr, qc_curves_no_tcr
+)
+```
+
+Stratification of cells by mitochondrial content.
+
+```{r}
+obj$tag.mt <- case_when(
+  obj$percent.mt > 20 ~ "elim_mt",
+  obj$percent.mt >= 15 & obj$percent.mt <= 20 ~ "high_mt",
+  obj$percent.mt >= 10 & obj$percent.mt < 15 ~ "int_mt",
+  obj$percent.mt < 10 ~ "low_mt"
+)
+obj$tag.mt <- factor(obj$tag.mt, levels = c("elim_mt", "low_mt", "int_mt", "high_mt"))
+# --- Summary table ---
+print(table(obj$tag.mt, obj$tag))
+```
+
+IC05 - mitochondrial content vs TCR detection. Cutoff set at 20% percent.mt.
+
+```{r}
+md <- obj@meta.data
+md$tag <- factor(md$tag, levels = c("Sample1", "Sample2", "Sample3", "Sample4"))
+md$tag.tcr_label <- ifelse(md$tag.tcr == "yes", "Cells with TCR", "Cells without TCR")
+md$tag.tcr_label <- factor(
+  md$tag.tcr_label,
+  levels = c("Cells with TCR", "Cells without TCR")
+)
+mito_plots_filter <- ggplot(
+  md,
+  aes(
+    x = log(percent.mt),
+    y = log(percent.rpa),
+    color = tag.mt,
+    shape = tag.tcr
+  )
+) +
+  geom_point(alpha = 0.3, size = 1.5) +
+  facet_grid(
+    rows = vars(tag.tcr_label),
+    cols = vars(tag)
+  ) +
+  geom_vline(
+    xintercept = log(c(10, 15, 20)),
+    linetype = "dashed",
+    linewidth = 0.3,
+    color = "black"
+  ) +
+  scale_color_manual(
+    values = c(
+      "elim_mt" = "red3",
+      "high_mt" = "orange2",
+      "int_mt" = "green4",
+      "low_mt" = "gray20"
+    )
+  ) +
+  scale_shape_manual(values = c("yes" = 1, "no" = 3)) +
+  labs(
+    title = "Mitochondrial filtering",
+    x = "log(percent.mt)",
+    y = "log(percent.rpa)",
+    color = "MT category",
+    shape = "TCR"
+  ) +
+  theme_ic
+plots_list[["IC05_qc_mito_filter_tcrb"]] <- mito_plots_filter
+print(plots_list[["IC05_qc_mito_filter_tcrb"]])
+rm(mito_plots_filter, md)
+```
+
+# doublets
+
+Doublet detection with scDblFinder.
+
+https://github.com/plger/scDblFinder?tab=readme-ov-file
+https://plger.github.io/scDblFinder/articles/scDblFinder.html
+
+```{r, warning=FALSE}
+set.seed(123)
+# --- Transform Seurat to SCE ---
+sce_obj <- as.SingleCellExperiment(obj, assay = "RNA")
+colData(sce_obj)$tag <- obj$tag
+sce_obj <- scDblFinder(
+  sce_obj,
+  samples = "tag",
+  clusters = FALSE,
+  BPPARAM = BiocParallel::SerialParam(RNGseed = 123)
+)
+# --- Return to Seurat ---
+obj$scDblFinder.score <- sce_obj$scDblFinder.score
+obj$scDblFinder.class <- sce_obj$scDblFinder.class
+table(obj$scDblFinder.class)
+rm(sce_obj)
+```
+
+IC06 - doublet score vs number of TRB sequences.
+
+```{r}
+doublet_plots <- ggplot(
+  obj@meta.data,
+  aes(x = logreads, y = scDblFinder.score, color = scDblFinder.class)
+) +
+  geom_point(alpha = 0.3, size = 1.5) +
+  facet_wrap(~tag) +
+  scale_color_manual(
+    values = c(
+      "doublet" = "red3",
+      "singlet" = "gray20"
+    )
+  ) +
+  labs(
+    title = "Doublets",
+    x = "logreads",
+    y = "scDblFinder score",
+    color = "scDblFinder class"
+  ) +
+  theme_ic
+plots_list[["IC06_qc_doublets_tcrb"]] <- doublet_plots
+print(plots_list$IC06_qc_doublets_tcrb)
+rm(doublet_plots)
+```
+
+# mixcr
+
+Cell Ranger does not recover the TCR of T cells with high TCR gene expression; MiXCR rescues them:
+
+1. Assign each cell to its corresponding GEM using GEX-based cell calls generated by Cell Ranger.  
+2. Restrict MiXCR analysis to GEMs identified as containing cells.  
+
+The `10x-sample-sheet.tsv` file is written to results/<round>/mixcr/; it must be copied to the MiXCR working
+directory (eprieto/mixcr/ivs-tcr/<round>/) before running scripts/<round>/mixcr/script_mixcr_gex.sh.
+
+```{r}
+table <- data.frame(
+  Sample     = obj@meta.data$tag,
+  tagPattern = "",
+  `CELL*`    = sub(
+    "-1$", "",
+    sub(".*_", "", row.names(obj@meta.data))
+  ),
+  stringsAsFactors = FALSE,
+  check.names = FALSE
+)
+dir.create(dirname(sheet_mixcr), recursive = TRUE, showWarnings = FALSE)
+write.table(table, sheet_mixcr, sep = "\t", row.names = FALSE, quote = FALSE)
+rm(table)
+```
+
+MiXCR was run on the selected GEMs (documentation only; not run by this Rmd).
+
+Clone tables loaded from data/<round>/mixcr/.
+
+```{r, warning=FALSE}
+files <- c(
+  "sample_result.Sample1.clones.tsv",
+  "sample_result.Sample2.clones.tsv",
+  "sample_result.Sample3.clones.tsv",
+  "sample_result.Sample4.clones.tsv"
+)
+mixcr_list <- list()
+mixcr_long_list <- list()   # one row per cell and chain, with its UMIs
+for (i in files) {
+  # quote = "": the quality strings hold "'", which the default quoting takes as quotes (rows were lost)
+  mixcr <- read.table(file.path(datapath_mixcr, i), header = TRUE, sep = "\t", stringsAsFactors = FALSE,
+                      quote = "", comment.char = "") %>%
+    filter(cellGroup != "contamination") %>%
+    # non-productive chains (stop codon "*" or frameshift "_" in the CDR3) are dropped; the cell keeps the rest
+    filter(!grepl("[*_]", aaSeqCDR3)) %>%
+    # only the chains of the main MiXCR cell group of the cell (most UMIs, then reads); "undefined" dropped
+    filter(cellGroup != "undefined") %>%
+    group_by(tagValueCELL, cellGroup) %>%
+    mutate(group_umi = sum(uniqueMoleculeCount), group_reads = sum(readCount)) %>%
+    group_by(tagValueCELL) %>%
+    filter(cellGroup == cellGroup[order(-group_umi, -group_reads)][1]) %>%
+    ungroup()
+  mixcr_long_list[[i]] <- mixcr %>%
+    transmute(sample = sub("^sample_result\\.(.*)\\.clones\\.tsv$", "\\1", i), barcode = tagValueCELL, v = sub("\\*.*", "", bestVHit), j = sub("\\*.*", "", bestJHit),
+              cdr3 = aaSeqCDR3, chain = topChains, umi = uniqueMoleculeCount) %>%
+    group_by(barcode) %>%
+    arrange(factor(chain, levels = c("TRA", "TRB")), .by_group = TRUE) %>%
+    mutate(order = row_number()) %>%
+    ungroup()
+mixcr <- mixcr %>%
+  select(tagValueCELL, bestVHit, bestDHit, bestJHit, aaSeqCDR3, topChains) %>%
+  mutate(
+    bestVHit = sub("\\*.*", "", bestVHit),
+    bestDHit = sub("\\*.*", "", bestDHit),
+    bestJHit = sub("\\*.*", "", bestJHit)
+  )
+mixcr <- mixcr %>%
+  group_by(tagValueCELL) %>%
+  arrange(factor(topChains, levels = c("TRA", "TRB")), .by_group = TRUE) %>%
+  summarise(
+    bestVHit = paste(bestVHit, collapse = ";"),
+    bestJHit = paste(bestJHit, collapse = ";"),
+    aaSeqCDR3 = paste(aaSeqCDR3, collapse = ";"),
+    topChains = paste(topChains, collapse = ";"),
+    .groups = "drop"
+  ) %>%
+  distinct()
+colnames(mixcr) <- c("barcode", paste0(c("v_gene", "j_gene", "cdr3", "chains"), "_mixcr"))
+mixcr <- mixcr %>% filter(if_any(c(v_gene_mixcr, j_gene_mixcr, cdr3_mixcr, chains_mixcr), ~ . != "" & !is.na(.)))
+mixcr_list[[i]] <- mixcr
+}
+mixcr <- bind_rows(mixcr_list) %>% as.data.frame()
+# Internal control
+barcodes <- read.table(sheet_mixcr, header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+barcodes <- barcodes$CELL.
+message(
+  round(sum(mixcr$barcode %in% barcodes) / length(mixcr$barcode) * 100, 2),
+  "% of mixcr barcodes are in the Seurat object"
+)
+rm(mixcr_list, barcodes, files, i)
+```
+
+MiXCR clonotypes added to the metadata.
+ 
+```{r}
+obj@meta.data$barcode <- str_extract(rownames(obj@meta.data), "(?<=_)[^-]+")
+row.names <- rownames(obj@meta.data)
+obj@meta.data <- obj@meta.data %>% left_join(mixcr, by = "barcode")
+obj@meta.data$tag.tcr_mixcr <- ifelse(is.na(obj@meta.data$chains_mixcr) | obj@meta.data$chains_mixcr == "", "no", "yes")
+rownames(obj@meta.data) <- row.names
+rm(mixcr, row.names)
+```
+
+Combined annotation (Cell Ranger + MiXCR) to maximise TCR recovery.
+
+```{r}
+obj@meta.data <- obj@meta.data  %>%
+  mutate(
+    v_gene_combi = ifelse(tag.tcr == "yes", v_gene,
+                          ifelse(tag.tcr_mixcr == "yes", v_gene_mixcr, NA_character_)),
+    j_gene_combi = ifelse(tag.tcr == "yes", j_gene,
+                          ifelse(tag.tcr_mixcr == "yes", j_gene_mixcr, NA_character_)),
+    cdr3_combi   = ifelse(tag.tcr == "yes", cdr3,
+                          ifelse(tag.tcr_mixcr == "yes", cdr3_mixcr, NA_character_)),
+    chains_combi = ifelse(tag.tcr == "yes", chains,
+                          ifelse(tag.tcr_mixcr == "yes", chains_mixcr, NA_character_))
+  )
+obj@meta.data$tag.tcr_combi <- ifelse(is.na(obj@meta.data$chains_combi) | obj@meta.data$chains_combi == "", "no", "yes")
+```
+
+# corrected TCR
+
+The TCR of each cell is rebuilt from one row per chain (TRA or TRB), choosing per chain type:
+
+1. **Source.** The Cell Ranger contigs of the GEM (`vdj_contigs` in params.R: all_contig_annotations.csv, every
+   productive contig of every GEM, whether Cell Ranger called it a cell or not; UMIs summed per chain). They are
+   used when the chain of that type with most UMIs has at least `cr_min_umi` UMIs; otherwise the MiXCR chains
+   of the cell (productive, main MiXCR cell group). Cell Ranger is given priority because MiXCR can assign
+   the chain of a cell to another clone with the same V gene (R1: the TRA of clone 669 reported as the TRA of
+   clone 574).
+2. **Main chain.** The chain with most UMIs.
+3. **Same V gene.** Only one chain per V gene is kept (the one with most UMIs): a second chain with the V gene
+   of another chain of the cell and another CDR3 is a PCR chimera (the CDR3-J of an abundant transcript of
+   another clone joined to the V gene of the cell's own transcript), not a second chain of the cell.
+4. **UMI rule.** A second chain (other V gene) is kept when it has at least `chain_frac` of the UMIs of the main
+   chain of its type; under it, it is ambient and dropped. Dropped chains are kept in `chains_dropped_umi`
+   (chain, CDR3 and its UMIs / UMIs of the main chain, or "same V").
+5. **Cells removed** (`tcr_rules_keep` FALSE): 2 or more TRB left (a second TRB with another V gene and
+   >= `chain_frac` of the UMIs = a second cell in the GEM, a doublet; `tcr_doublet` keeps them), or not at least
+   one TRA and one TRB (a full alpha-beta TCR cannot be reconstructed). Two TRA are kept (dual-TRA cells).
+
+The chains of the combined TCR are written TRA first, then TRB, and within a type by V gene, CDR3 and J, so the
+same set of chains always gives the same definition. `tcr_source` = where the chains come from.
+
+```{r}
+{
+  md <- obj@meta.data
+  md$cell <- rownames(md)
+  md$key <- paste(tolower(md$sample), md$barcode)
+  stopifnot(!anyDuplicated(md$key))
+  # Cell Ranger: every productive contig of the GEM
+  cr_long <- read.csv(file.path(data_dir, vdj_contigs), stringsAsFactors = FALSE) %>%
+    filter(productive %in% c("true", "True", TRUE), chain %in% c("TRA", "TRB"), cdr3 != "") %>%
+    transmute(key = paste(tolower(sample), sub("-.*", "", barcode)), chain, v = v_gene, j = j_gene, cdr3, umi = umis) %>%
+    filter(key %in% md$key) %>%
+    group_by(key, chain, v, j, cdr3) %>% summarise(umi = sum(umi), .groups = "drop") %>%
+    mutate(source = "CR")
+  # MiXCR: productive chains of the main cell group of the cell
+  mx_long <- bind_rows(mixcr_long_list) %>% filter(cdr3 != "") %>%
+    transmute(key = paste(tolower(sample), barcode), chain, v, j, cdr3, umi = as.numeric(umi)) %>%
+    filter(key %in% md$key) %>% mutate(source = "MiXCR")
+  # 1. source per cell and chain type
+  cr_ok <- cr_long %>% group_by(key, chain) %>% summarise(cr_max = max(umi), .groups = "drop") %>%
+    filter(cr_max >= cr_min_umi)
+  chains_long <- bind_rows(cr_long %>% semi_join(cr_ok, by = c("key", "chain")),
+                           mx_long %>% anti_join(cr_ok, by = c("key", "chain"))) %>%
+    # 2-3. main chain, one chain per V gene
+    arrange(key, chain, desc(umi), v, cdr3) %>%
+    group_by(key, chain) %>%
+    mutate(umi_max = dplyr::first(umi), same_v = duplicated(v),
+           # 4. UMI rule
+           keep = !same_v & umi >= chain_frac * umi_max) %>%
+    ungroup()
+  stopifnot(!anyNA(chains_long$umi))
+  cat("chains per source and decision:\n")
+  print(chains_long %>% left_join(md %>% select(key, sample), by = "key") %>%
+          group_by(sample, source) %>%
+          summarise(chains = n(), kept = sum(keep), same_v = sum(same_v),
+                    under_umi_frac = sum(!same_v & !keep), .groups = "drop") %>% as.data.frame())
+  dropped <- chains_long %>% filter(!keep) %>%
+    group_by(key) %>%
+    summarise(chains_dropped_umi = paste(ifelse(same_v, sprintf("%s %s (same V)", chain, cdr3),
+                                                sprintf("%s %s (%g/%g UMIs)", chain, cdr3, umi, umi_max)),
+                                         collapse = "; "), .groups = "drop")
+  kept <- chains_long %>% filter(keep) %>%
+    arrange(key, chain, v, cdr3, j) %>%
+    group_by(key) %>%
+    summarise(v_gene_combi = paste(v, collapse = ";"), j_gene_combi = paste(j, collapse = ";"),
+              cdr3_combi = paste(cdr3, collapse = ";"), chains_combi = paste(chain, collapse = ";"),
+              tcr_source = paste(sort(unique(source)), collapse = "+"),
+              tcr_doublet = if (sum(chain == "TRB") >= 2)
+                paste(sprintf("%s %s (%g UMIs)", v[chain == "TRB"], cdr3[chain == "TRB"], umi[chain == "TRB"]), collapse = "; ")
+                else "",
+              .groups = "drop")
+  row.names <- rownames(md)
+  md <- md %>%
+    select(-v_gene_combi, -j_gene_combi, -cdr3_combi, -chains_combi) %>%
+    left_join(kept, by = "key") %>%
+    left_join(dropped, by = "key") %>%
+    mutate(tag.tcr_combi = ifelse(is.na(chains_combi) | chains_combi == "", "no", "yes"),
+           chains_dropped_umi = coalesce(chains_dropped_umi, ""), tcr_doublet = coalesce(tcr_doublet, ""),
+           tcr_source = coalesce(tcr_source, ""))
+  count_chain <- function(x, ch) lengths(regmatches(x, gregexpr(ch, x)))
+  chains_r <- ifelse(is.na(md$chains_combi), "", md$chains_combi)
+  md <- md %>%
+    mutate(rule_trb2 = count_chain(chains_r, "TRB") >= 2,
+           rule_single = chains_r != "" & (count_chain(chains_r, "TRA") == 0 | count_chain(chains_r, "TRB") == 0),
+           tcr_rules_keep = !(rule_trb2 | rule_single))
+  print(md %>% group_by(sample, tcr_source) %>%
+          summarise(cells = n(), chain_dropped = sum(chains_dropped_umi != ""),
+                    two_tra = sum(count_chain(coalesce(chains_combi, ""), "TRA") >= 2 & !rule_trb2),
+                    doublet_2trb = sum(rule_trb2), single_chain = sum(rule_single),
+                    removed = sum(!tcr_rules_keep), .groups = "drop") %>%
+          as.data.frame())
+  md <- md %>% select(-cell, -key, -starts_with("rule_"))
+  rownames(md) <- row.names
+  obj@meta.data <- md
+  rm(md, cr_long, mx_long, cr_ok, chains_long, dropped, kept, count_chain, chains_r, row.names)
+}
+rm(mixcr_long_list)
+```
+
+# filtering
+
+Cell filtering, based on:
+
+- Doublets.
+- Ribosomal genes.
+- TCR genes (https://github.com/ncborcherding/Trex/).
+- Genes with very low expression.
+- Cells with >20% percent.mt.
+- Cells without TCR information.
+- Cells removed by the TCR rules (`tcr_rules_keep`).
+
+```{r}
+obj <- subset(obj, subset = scDblFinder.class != "doublet")
+all_genes <- rownames(obj)
+counts <- GetAssayData(obj, assay = "RNA", layer = "counts")
+tcr_genes <- setdiff(all_genes, quietTCRgenes(all_genes))
+ribo_genes <- quietRibogenes(all_genes)
+expressed_genes <- rownames(counts)[rowSums(counts > 0) >= 5]
+keep_genes <- setdiff(intersect(all_genes, expressed_genes), c(tcr_genes, ribo_genes))
+keep_cells <- rownames(obj@meta.data)[
+  obj@meta.data$tag.mt != "elim_mt" &
+  obj@meta.data$tag.tcr_combi != "no" &
+  obj@meta.data$tcr_rules_keep
+]
+obj <- subset(obj, features = keep_genes, cells = keep_cells)
+rm(all_genes, counts, tcr_genes, ribo_genes, expressed_genes, keep_genes, keep_cells)
+```
+
+# sctransform
+
+Normalization and variance stabilization with SCTransform.
+
+https://satijalab.org/seurat/articles/sctransform_vignette
+
+```{r}
+obj <- SCTransform(obj = obj, vars.to.regress = "percent.mt", verbose = FALSE, return.only.var.genes = FALSE)
+obj <- RunPCA(obj, verbose = FALSE)
+ElbowPlot(obj, reduction = "pca")
+obj <- RunTSNE(obj, dims = 1:ndim, seed.use = 123)
+obj <- RunUMAP(obj, dims = 1:ndim, seed.use = 123)
+obj <- FindNeighbors(obj, dims = 1:ndim, verbose = FALSE)
+obj <- FindClusters(obj, verbose = FALSE, resolution = cluster_res, random.seed = 123)
+```
+
+Internal control: TCR detection by tool.
+
+```{r}
+g1 <- DimPlot(obj, group.by = "tag.tcr", pt.size = 0.1, cols = c("yes" = "#3c4b99",  "no" = "lightgray")) + theme(aspect.ratio = 1) + ggtitle("cellranger")
+g2 <- DimPlot(obj, group.by = "tag.tcr_mixcr", pt.size = 0.1, cols = c("yes" = "#3c4b99",  "no" = "lightgray")) + theme(aspect.ratio = 1) + ggtitle("mixcr")
+g3 <- DimPlot(obj, group.by = "tag.tcr_combi", pt.size = 0.15, cols = c("yes" = "#3c4b99",  "no" = "lightgray")) + theme(aspect.ratio = 1) + ggtitle("cellranger+mixcr")
+print(wrap_plots(g1, g2, g3, ncol = 3))
+rm(g1, g2, g3)
+```
+
+# magic
+
+Imputed expression with MAGIC (Python magic-impute through reticulate; conda env magic_env, MAGIC_PYTHON
+to use another one).
+
+```{r, warning=FALSE}
+top_ranked_genes <- 500
+genes <- c(
+  "CD4", "CD8A", "CD8B",
+  "ENTPD1", "PDCD1", "HAVCR2", "TIGIT", "LAG3",
+  "TNFRSF18", "TNFRSF9",
+  "ITGA1", "ITGA2", "ITGAE",
+  "CXCL13", "TOX",
+  "GZMK", "GZMB", "PRF1", "NKG7", "IFNG",
+  "CD27", "CD28", "CD69",
+  "TCF7", "LEF1", "LTB", "KLF2", "SELL", "CCR7",
+  "IL2RA", "IL2RB", "IL7R", "IL12RB1", "IL12RB2", "IL15RA", "IL18R1", "IL18RAP",
+  "KIR2DL1", "KIR2DL2", "KIR2DL3", "KIR2DL4", "KIR2DL5A", "KIR2DL5B",
+  "KIR2DS1", "KIR2DS2", "KIR2DS3", "KIR2DS4", "KIR2DS5",
+  "KIR3DL1", "KIR3DL2", "KIR3DL3", "KIR3DS1"
+)
+DefaultAssay(obj) <- "SCT"
+if (inherits(obj[["SCT"]], "Assay5")) {
+  obj[["SCT"]] <- JoinLayers(obj[["SCT"]])
+}
+if (inherits(obj[["SCT"]], "Assay5")) {
+  sct_layers <- Layers(obj[["SCT"]])
+  layer_use <- if ("data" %in% sct_layers) {
+    "data"
+  } else if ("counts" %in% sct_layers) {
+    "counts"
+  } else {
+    sct_layers[1]
+  }
+  mat <- LayerData(
+    object = obj,
+    assay = "SCT",
+    layer = layer_use
+  )
+} else {
+  mat <- obj[["SCT"]]@data
+}
+mat <- mat[rowSums(mat) > 0, colSums(mat) > 0, drop = FALSE]
+if (!is.null(top_ranked_genes)) {
+  gene_rank <- Matrix::rowSums(abs(mat))
+  top_genes <- names(sort(gene_rank, decreasing = TRUE))[seq_len(
+    min(top_ranked_genes, length(gene_rank))
+  )]
+  genes_present_in_mat <- genes[genes %in% rownames(mat)]
+  genes_missing_from_mat <- setdiff(genes, genes_present_in_mat)
+  if (length(genes_missing_from_mat) > 0) {
+    message("Selected genes not present before MAGIC: ", paste(genes_missing_from_mat, collapse = ", "))
+  }
+  genes_to_keep <- unique(c(top_genes, genes_present_in_mat))
+  mat <- mat[genes_to_keep, , drop = FALSE]
+}
+message("Matrix for MAGIC: ", nrow(mat), " genes x ", ncol(mat), " cells")
+message(
+  "Approx dense size: ",
+  round(nrow(mat) * ncol(mat) * 8 / 1024^3, 2),
+  " GB"
+)
+gc()
+message("Initialized MAGIC imputation")
+magic_input <- t(as.matrix(mat))
+magic_res <- Rmagic::magic(
+  magic_input,
+  verbose = FALSE,
+  seed = 123
+)
+rm(magic_input)
+gc()
+magic_mat <- t(as.matrix(magic_res$result))
+rm(magic_res)
+gc()
+common_cells <- intersect(
+  colnames(obj),
+  colnames(magic_mat)
+)
+genes_present <- genes[genes %in% rownames(magic_mat)]
+genes_missing <- setdiff(genes, genes_present)
+if (length(genes_missing) > 0) {
+  message("Missing genes after MAGIC: ", paste(genes_missing, collapse = ", "))
+}
+for (j in genes_present) {
+  vals <- magic_mat[j, common_cells]
+  new_col <- paste0(j, "_mag")
+  obj[[new_col]] <- NA_real_
+  obj@meta.data[common_cells, new_col] <- as.numeric(vals)
+}
+obj[["MAGIC_SCT"]] <- CreateAssayObject(data = magic_mat)
+rm(magic_mat)
+gc()
+message("Completed MAGIC")
+
+```
+
+IC07 - UMAPs of the imputed genes of interest. MAGIC values added to the metadata; the MAGIC object is kept
+for later use.
+
+```{r}
+# --- Umap plots ---
+p <- FeaturePlot(
+  obj,
+  features = c("PDCD1_mag", "ENTPD1_mag", paste0(genes, "_mag")),
+  ncol = 6, pt.size = 0.25
+) &
+  scale_color_gradientn(
+    colours = c("#D9F2E6", "#52B788", "#2C7FB8", "#08306B"),
+    oob = scales::squish,
+    na.value = "grey80"
+  ) &
+  theme(aspect.ratio = 1)
+plots_list[["IC07_GOIs_Magic"]] <- p
+# --- Save Magic data ---
+obj_MAGIC <- CreateSeuratObject(obj@assays$MAGIC_SCT)
+obj_MAGIC <- AddMetaData(obj = obj_MAGIC, metadata = obj@meta.data)
+saveRDS(obj_MAGIC, file.path(results_dir, "seurat", "magic.rds"))
+rm(obj_MAGIC)
+# --- Eliminate Magic assay and free unused memory ---
+DefaultAssay(obj) <- "SCT"
+obj[["MAGIC_SCT"]] <- NULL
+gc()
+rm(g, p, new_col, genes, common_cells, genes_present, genes_missing)
+```
+
+IC08 - ridge plots of CD4, CD8A/B and ENTPD1 expression by sample.
+
+```{r, warning=FALSE}
+markers <- c("CD8A_mag", "CD8B_mag", "CD4_mag", "ENTPD1_mag")
+ridge_plots <- list()
+for (i in markers) {
+  x <- data.frame(
+    marker_value = obj@meta.data[[i]],
+    sample_type = obj@meta.data$tag
+  )
+  g <- ggplot(x, aes(x = marker_value, y = sample_type, fill = sample_type)) +
+    geom_density_ridges(
+      aes(point_color = 1, point_fill = sample_type),
+      alpha = 0.75,
+      jittered_points = TRUE,
+      point_alpha = 0.1,
+      point_color = "black",
+      position = position_points_jitter(width = 0.05, height = 0),
+      point_shape = "|"
+    ) +
+    scale_fill_brewer(palette = "Paired") +
+    labs(
+      title = i,
+      x = "MAGIC-imputed expression",
+      y = "Sample",
+      fill = "Sample"
+    ) +
+    theme_ic +
+    theme(
+      legend.position = "none"
+    )
+  ridge_plots[[i]] <- g
+}
+plots_list[["IC08_cd48_density"]] <- wrap_plots(ridge_plots, ncol = 3)
+print(plots_list[["IC08_cd48_density"]])
+rm(markers, ridge_plots, i, x, g)
+```
+
+# pdfcluster
+
+CD4/CD8 thresholds defined by density-based clustering (pdfCluster) of the MAGIC values.
+
+```{r}
+n_per_sample <- 100
+sample_var <- obj@meta.data$tag
+idx_list <- split(seq_along(sample_var), sample_var)
+idx_selected <- unlist(lapply(idx_list, function(idx) {
+  idx[seq_len(min(n_per_sample, length(idx)))]
+}), use.names = FALSE)
+```
+
+Distribution of each marker, one threshold per marker (`pdf_markers` in params.R).
+
+```{r}
+seeds <- c(CD4_mag = 123, CD8A_mag = 456, CD8B_mag = 789)
+thresholds <- setNames(numeric(length(pdf_markers)), pdf_markers)
+for (m in pdf_markers) {
+  set.seed(seeds[[m]])
+  sc <- obj@meta.data[[m]][idx_selected]
+  pd <- pdfCluster(sc, hmult = 0.75)
+  cl <- groups(pd)
+  names(cl) <- names(sc)
+  print(table(cl))
+  print(tapply(sc, cl, summary))
+  pdfcluster_plots[[sub("_mag$", "", m)]] <- {
+    grid.newpage()
+    dens <- density(sc)
+    plot(dens, main = m, ylim = c(-0.005, max(dens$y)))
+    abline(v = tapply(sc, cl, min)[-1], lty = 3, lwd = 2, col = "gray")
+    abline(v = tapply(sc, cl, max)[-1], lty = 3, lwd = 2, col = "gray")
+    abline(h = c(-0.001, -0.005))
+    text(x = sc[cl == 1], y = -0.001, col = "green3", label = "|")
+    text(x = sc[cl == 2], y = -0.005, col = "red3", label = "|")
+    text(x = sc[cl == 3], y = -0.005, col = "purple", label = "|")
+    recordPlot()
+  }
+  thresholds[[m]] <- sort(tapply(sc, cl, min), na.last = NA)[2]
+  # Named thresholds, as used below: thresholdCD4, thresholdCD8A, thresholdCD8B.
+  assign(paste0("threshold", sub("_mag$", "", m)), thresholds[[m]])
+}
+print(thresholds)
+rm(sc, pd, cl, m)
+```
+
+IC09 - consistency of the pdfCluster thresholds across samples.
+
+```{r, warning=FALSE}
+# One panel per CD8 marker of the round (pdf_markers in params.R): that marker against CD4, coloured by the
+# other CD8 marker when the round has two.
+cd8_markers <- setdiff(pdf_markers, "CD4_mag")
+md <- as.data.frame(obj@meta.data[, c(pdf_markers, "ENTPD1_mag"), drop = FALSE])
+md$clusters <- obj@meta.data$seurat_clusters
+panels <- lapply(cd8_markers, function(m) {
+  other <- setdiff(cd8_markers, m)
+  colour_by <- if (length(other)) other[1] else "ENTPD1_mag"
+  ggplot(md, aes(x = .data[[m]], y = .data[["CD4_mag"]])) +
+    geom_point(aes(color = .data[[colour_by]]), alpha = 0.3, size = 0.8) +
+    geom_density_2d(aes(group = clusters), color = "black", linewidth = 0.3, alpha = 0.6) +
+    scale_color_viridis_c(option = "H") +
+    facet_wrap(~clusters) +
+    geom_vline(xintercept = thresholds[[m]], linetype = "dashed", linewidth = 0.3) +
+    geom_hline(yintercept = thresholds[["CD4_mag"]], linetype = "dashed", linewidth = 0.3) +
+    labs(x = sub("_mag$", "", m), y = "CD4", color = sub("_mag$", "", colour_by)) +
+    theme_ic
+})
+plots_list[["IC09_pdfCluster_thresholds"]] <- wrap_plots(panels, ncol = length(panels))
+print(plots_list[["IC09_pdfCluster_thresholds"]])
+rm(panels, md, cd8_markers)
+```
+
+Cells classified as CD4+ or CD8+.
+
+```{r}
+# --- Cells of too low quality for the call (low_quality in params.R) ---
+bad <- eval(low_quality, obj@meta.data)
+# --- CD8+ T cells ---
+obj$CD8ind <- rep(FALSE, length(colnames(obj)))
+obj$CD8ind[obj$CD8A_mag > thresholdCD8A & obj$CD4_mag < thresholdCD4 & !bad] <- TRUE
+# --- CD4+ T cells ---
+obj$CD4ind <- rep(FALSE, length(colnames(obj)))
+obj$CD4ind[obj$CD8A_mag < thresholdCD8A & obj$CD4_mag > thresholdCD4 & !bad] <- TRUE
+# --- MAGIC call ---
+obj$magic.method <- ifelse(obj$CD8ind == TRUE & obj$CD4ind == FALSE, "cd8",
+                         ifelse(obj$CD8ind == FALSE & obj$CD4ind == TRUE, "cd4", "unknown"))
+rm(bad)
+```
+
+# annotations
+
+Cell identities refined with scGate.
+<https://github.com/carmonalab/scGate>
+
+```{r, warning=FALSE}
+scGate_models_DB <- get_scGateDB(version = "v0.17")   # pinned scGate DB version
+models.pbmc <- scGate_models_DB$human$PBMC
+obj <- scGate(obj, assay = "SCT", model = models.pbmc)
+obj$scGate_multi <- ifelse(is.na(obj$scGate_multi), "unknown", obj$scGate_multi)
+rm(scGate_models_DB, models.pbmc)
+```
+
+IC10 - MAGIC vs scGate.
+
+```{r}
+table(obj$magic.method, obj$scGate_multi)
+p1 <- DimPlot(obj, group.by = "scGate_multi", split.by = "magic.method") + theme(aspect.ratio = 1) + ggtitle("magic.method_vs_scGate")
+```
+
+Consensus celltype from MAGIC and scGate; MAGIC is the primary classifier and scGate resolves the unknowns.
+
+```{r}
+obj$celltype <- "unknown"
+if (celltype_rule == "magic_first") {
+  # MAGIC decides; scGate only resolves the cells MAGIC leaves as unknown.
+  obj$celltype <- ifelse(obj$magic.method == "cd4", "cd4", obj$celltype)
+  obj$celltype <- ifelse(obj$magic.method == "cd8", "cd8", obj$celltype)
+  obj$celltype <- ifelse(obj$magic.method == "unknown" & obj$scGate_multi == "CD4T", "cd4", obj$celltype)
+  obj$celltype <- ifelse(obj$magic.method == "unknown" & obj$scGate_multi == "CD8T", "cd8", obj$celltype)
+} else if (celltype_rule == "consensus") {
+  # MAGIC and scGate must agree, otherwise the cell stays unknown.
+  obj$celltype <- ifelse(obj$magic.method == "cd4" & obj$scGate_multi == "CD4T", "cd4", obj$celltype)
+  obj$celltype <- ifelse(obj$magic.method == "cd8" & obj$scGate_multi == "CD8T", "cd8", obj$celltype)
+} else {
+  stop("celltype_rule must be \"magic_first\" or \"consensus\"")
+}
+table(obj$magic.method, obj$celltype)
+p2 <- DimPlot(obj, group.by = "magic.method", split.by = "celltype") + theme(aspect.ratio = 1) + ggtitle("consensus")
+plots_list[["IC10_celltype"]] <- wrap_plots(p1, p2, nrow = 2)
+print(plots_list$IC10_celltype)
+rm(p1, p2)
+```
+
+ProjecTILs annotations (<https://github.com/carmonalab/ProjecTILs>): CD4+ and CD8+ T cells (consensus
+`celltype`) are projected onto the human CD4T and CD8T reference atlases (resources/projectils/).
+
+```{r}
+# --- Projection of each lineage on its reference (same call as R1) ---
+projectils <- lapply(c(cd4 = "CD4T", cd8 = "CD8T"), function(lineage) {
+  ref.use <- load.reference.map(ref = file.path(project_dir, "resources", "projectils", paste0(lineage, "_human_ref_v1.rds")))
+  cells <- subset(obj, subset = celltype == ifelse(lineage == "CD4T", "cd4", "cd8"))
+  cells <- make.projection(cells, ref = ref.use, filter.cells = FALSE, skip.normalize = TRUE, ncores = 8)
+  cells <- cellstate.predict(ref = ref.use, query = cells)
+  cells@meta.data[, c("functional.cluster", "functional.cluster.conf")]
+})
+obj <- AddMetaData(obj, do.call(rbind, unname(projectils)))
+table(obj$celltype, obj$functional.cluster, useNA = "ifany")
+# --- Plots ---
+p1 <- DimPlot(obj, group.by = "functional.cluster", split.by = "sample", pt.size = 0.5, cols = phenotype_colors, ncol = 2) + theme(aspect.ratio = 1) + ggtitle("ProjecTILs")
+p2 <- DimPlot(obj, group.by = "celltype", split.by = "functional.cluster", pt.size = 0.5, ncol = 4) + theme(aspect.ratio = 1) + ggtitle("celltype_vs_ProjecTILs")
+plots_list[["IC11_ProjecTILs"]] <- wrap_plots(p1, p2, ncol = 2)
+print(plots_list$IC11_ProjecTILs)
+rm(projectils, p1, p2)
+```
+
+# save
+
+```{r}
+# --- Save plots (IC01..IC11 QC and annotation plots) ---
+dir.create(file.path(results_dir, "plots", "qc"), recursive = TRUE, showWarnings = FALSE)
+for (i in names(plots_list)) {
+  outfile <- file.path(results_dir, "plots", "qc", paste0(i, ".pdf"))
+  tryCatch({
+    pdf(file = outfile, width = 297 / 15, height = 210 / 15)
+    print(plots_list[[i]])
+    dev.off()
+  }, error = function(e) {
+    message("Error in plot: ", i)
+    message("  ", e$message)
+    if (dev.cur() != 1) {
+      try(dev.off(), silent = TRUE)
+    }
+  })
+}
+
+# --- Save Seurat object ---
+saveRDS(obj, file.path(results_dir, "seurat", object_main))
+```
