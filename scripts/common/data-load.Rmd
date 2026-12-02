@@ -559,7 +559,7 @@ Cell Ranger does not recover the TCR of T cells with high TCR gene expression; M
 2. Restrict MiXCR analysis to GEMs identified as containing cells.  
 
 The `10x-sample-sheet.tsv` file is written to results/<round>/mixcr/; it must be copied to the MiXCR working
-directory (eprieto/mixcr/ivs-tcr/<round>/) before running scripts/<round>/mixcr/script_mixcr_gex.sh.
+directory (eprieto/tools/mixcr/ivs-tcr/<round>/) before running scripts/<round>/mixcr/script_mixcr_gex.sh.
 
 ```{r}
 table <- data.frame(

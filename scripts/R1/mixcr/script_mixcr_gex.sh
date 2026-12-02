@@ -17,7 +17,7 @@
 docker run --rm \
   -e MI_LICENSE \
   -v /mnt/petasan_immuno/raw_data/itag/scSeq/Novogene/10x_Novogene_6/X204SC25054403-Z01-F001/01.RawData/ITAG_50_VDJ/:/raw:ro \
-  -v /mnt/bioinfnas/immuno/eprieto/mixcr/:/work \
+  -v /mnt/bioinfnas/immuno/eprieto/tools/mixcr/:/work \
   ghcr.io/milaboratory/mixcr/mixcr:4.7.0-235-develop \
   mixcr analyze 10x-sc-xcr-vdj-gemx-v3 \
     --species hsa \

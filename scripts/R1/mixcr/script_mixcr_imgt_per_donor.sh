@@ -14,7 +14,7 @@ set -euo pipefail
 # MiXCR license: export MI_LICENSE before sbatch (never write it in the script)
 LICENSE="${MI_LICENSE:?export MI_LICENSE before sbatch}"
 IMAGE="ghcr.io/milaboratory/mixcr/mixcr:4.7.0-235-develop"
-WORK_DIR="/mnt/bioinfnas/immuno/eprieto/mixcr/ivs-tcr/R1/AGZ_GEX"
+WORK_DIR="/mnt/bioinfnas/immuno/eprieto/tools/mixcr/ivs-tcr/R1/AGZ_GEX"
 LIB_DIR="${WORK_DIR}/libraries"
 LIB_NAME="imgt_hsa_tr_latest"
 IMGT_ZIP_URL="https://www.imgt.org/download/V-QUEST/IMGT_V-QUEST_reference_directory.zip"
@@ -300,7 +300,7 @@ from collections import defaultdict
 import os
 import re
 
-work_dir = "/mnt/bioinfnas/immuno/eprieto/mixcr/ivs-tcr/R1/AGZ_GEX"
+work_dir = "/mnt/bioinfnas/immuno/eprieto/tools/mixcr/ivs-tcr/R1/AGZ_GEX"
 base_analysis_dir = f"{work_dir}/validation"
 os.makedirs(base_analysis_dir, exist_ok=True)
 
